@@ -16,7 +16,6 @@ import {
     validateTransferBatch,
     MAX_TRANSFER_ITEMS,
     MAX_TRANSFER_STRING_BYTES,
-    MAX_TRANSFER_TEXT_BYTES,
 } from "../src/transfer/tool.js";
 import { truncateDiffText, MAX_RESULT_DIFF_BYTES, finalizeAppliedPatch } from "../src/mutation/final-result.js";
 import { checkPlannedPreviewCaps } from "../src/patch/refactor-preview.js";
@@ -222,7 +221,6 @@ test("transfer total-bytes cap trips", () => {
         to: "/tmp/out.txt",
         description: chunk,
     }));
-    void MAX_TRANSFER_TEXT_BYTES;
     const r = validateTransferBatch({ transfers });
     assert.equal(r.ok, false);
     assert.match((r as { ok: false; error: string }).error, /over .* bytes total/);

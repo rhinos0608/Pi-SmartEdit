@@ -44,6 +44,7 @@ import {
 } from "../anchor/anchor-resolution.js";
 import { applySymbolicEdits } from "../ast/symbolic-edits.js";
 import { isAstGrepAvailable, resolvePatternEdits } from "../ast/astgrep-anchor.js";
+import { MatchTier } from "./types.js";
 import type {
   EditItem,
   EditAnchor,
@@ -469,7 +470,7 @@ async function resolveSymbolicMutation(
       matchIndex: startByte,
       matchLength: endByte - startByte,
       newText: replacement,
-      tier: "exact" as MatchSpan["tier"],
+      tier: MatchTier.EXACT,
       replaceAll: false,
       matchNote: note,
     },
@@ -587,7 +588,7 @@ async function collectOneStructuralMutation(
       matchIndex: e.startByte,
       matchLength: Math.max(e.endByte - e.startByte, 0),
       newText: normalizeToLF(e.text),
-      tier: "exact" as MatchSpan["tier"],
+      tier: MatchTier.EXACT,
       replaceAll: false,
       matchNote: `structural pattern "${pattern}"`,
     });
@@ -720,7 +721,7 @@ async function collectOneHashlineMutation(
     matchIndex: startByte,
     matchLength: endByte - startByte,
     newText: replacement,
-    tier: "exact" as MatchSpan["tier"],
+    tier: MatchTier.EXACT,
     replaceAll: false,
     matchNote: `hashline ${result.tier}`,
   });

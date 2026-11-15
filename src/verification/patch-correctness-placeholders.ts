@@ -21,7 +21,6 @@ export function checkZeroValuePlaceholders(
   newContent: string,
   _config: LangConfig,
 ): PatchCheck {
-  void _config;
   if (!oldContent) {
     return { passed: true, details: "No old content to compare" };
   }

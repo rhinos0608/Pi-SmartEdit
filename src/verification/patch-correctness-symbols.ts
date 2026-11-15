@@ -514,7 +514,6 @@ const NON_CALL_KEYWORDS = /^(if|while|for|switch|catch|return|yield|typeof|insta
  * Returns a set of names that appear to be called as functions/constructors.
  */
 export function extractFunctionCalls(content: string, _languageId: string): Set<string> {
-  void _languageId;
   const calls = new Set<string>();
 
   // Match: identifier( — a function or constructor call

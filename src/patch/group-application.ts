@@ -370,8 +370,7 @@ export async function verifyPersistedGroup(args: VerifyPersistedArgs): Promise<V
     // Post-write verify.
     let postContent: string;
     try {
-        const statRes = await fsStat(canonicalTarget);
-        void statRes;
+        await fsStat(canonicalTarget);
         postContent = await safeReadUtf8(canonicalTarget);
     } catch (err) {
         diagnostics.push(`verify read failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -567,7 +566,7 @@ export async function executeEditGroup(args: ExecuteEditGroupArgs): Promise<Exec
         invalidations,
     });
     if (!preimage.ok) return { status: "terminal", result: preimage.result };
-    let canonicalTarget = preimage.canonicalTarget;
+    const canonicalTarget = preimage.canonicalTarget;
     const isNewFileGroup = preimage.isNewFileGroup;
     const resource = preimage.resource;
     const currentContent = preimage.currentContent;
@@ -716,7 +715,5 @@ export async function executeEditGroup(args: ExecuteEditGroupArgs): Promise<Exec
         stream,
     });
     if (!finalized.ok) return { status: "terminal", result: finalized.result };
-    canonicalTarget = finalized.canonicalTarget;
-    void canonicalTarget;
     return { status: "applied" };
 }
