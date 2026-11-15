@@ -9,7 +9,7 @@
  *   or load ./src/index.ts for repository-local use.
  */
 
-import type { ExtensionAPI, Theme, ToolResultEvent } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, Theme, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 import { sortHashlineEditsForApplication, formatHashlineBatchSummary } from "./hashline/hashline-batching.js";
 import {

@@ -1,7 +1,7 @@
 import { readFile as fsReadFile } from "fs/promises";
 import { resolve } from "path";
 
-import type { ToolResultEvent } from "@mariozechner/pi-coding-agent";
+import type { ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { LineRange, WorkspaceEvidenceEnvelope } from "@rhinos0608/pi-workspace-protocol";
 
 import { recordRead, recordReadSession } from "../context/read-cache";

@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import smartEdit from "../src/index.js";
 import { createPatchTool, type PatchToolDeps, type PatchTool } from "../src/patch.js";
 import { getEditModeSpec } from "../src/edit-modes/index.js";

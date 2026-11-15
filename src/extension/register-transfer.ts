@@ -1,5 +1,5 @@
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import type { Theme } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { appendDiagnosticsToContent } from "../mutation/post-mutation.js";
 import type { PatchToolDeps } from "../patch.js";
 import { createTransferTool } from "../transfer/tool.js";
