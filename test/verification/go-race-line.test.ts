@@ -14,7 +14,7 @@ for (const separator of ["/", "\\\\"]) test(`Go race diagnostics bound malformed
     const go = join(dir, "bin", "go");
     writeFileSync(go, "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'go version go1.22 fixture'; exit 0; fi\nprintf 'race: '; i=0; while [ \"$i\" -lt 60 ]; do printf '%s' \"$SEPARATOR\"; i=$((i+1)); done; printf 'x\\npkg/sub/file.go:42:10: data race\\n'; exit 1\n");
     chmodSync(go, 0o700);
-    const source = `import { GoRaceTool } from "./src/verification/concurrency-tools.ts";
+    const source = `import * as mod from "./src/verification/concurrency-tools.ts"; const GoRaceTool = mod.GoRaceTool ?? mod.default?.GoRaceTool;
       const filePath = process.env.FIXTURE + "/race.go";
       const input = { cwd: process.env.FIXTURE, filePath, languageId: "go", timeoutMs: 2000,
         changedTargets: [{ path: filePath, languageId: "go", kind: "function", name: "race",

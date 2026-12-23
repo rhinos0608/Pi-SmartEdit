@@ -503,27 +503,90 @@ function collectLiteralConditionFallback(content: string, isPy: boolean): FakeLo
 }
 
 function collectCatchFallback(content: string): FakeLogicFinding[] {
-  const catchRe = /catch\s*\([^)]*\)\s*\{(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/|pass(?:\s*;)?)*\}/g;
-  return collectPattern(content, catchRe, (_match, index, full) => {
-    if (hasIntentionalIgnore(content, index, full.length)) return null;
-    return {
-      rule: "empty-catch",
-      line: lineAtIndex(content, index),
-      message: "Empty catch block without justification",
-    };
-  });
+  const header = /catch\s*\([^)]*\)\s*\{/g;
+  const findings: FakeLogicFinding[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = header.exec(content)) !== null) {
+    const end = scanEmptyBody(content, match[0].length + match.index, "catch");
+    // An invalid token can itself start another catch; never re-scan the trivia.
+    header.lastIndex = Math.max(header.lastIndex, end.index);
+    if (!end.empty) continue;
+    if (!hasIntentionalIgnore(content, match.index, end.index - match.index)) {
+      findings.push({
+        rule: "empty-catch",
+        line: lineAtIndex(content, match.index),
+        message: "Empty catch block without justification",
+      });
+    }
+  }
+  return findings;
 }
 
 function collectExceptFallback(content: string): FakeLogicFinding[] {
-  const exceptRe = /except(?:\s+\w+(?:\s+as\s+\w+)?)?\s*:(?:\s|#[^\n]*|pass)*(?=\n|$)/g;
-  return collectPattern(content, exceptRe, (_match, index, full) => {
-    if (hasIntentionalIgnore(content, index, full.length)) return null;
-    return {
-      rule: "empty-catch",
-      line: lineAtIndex(content, index),
-      message: "Empty except block without justification",
-    };
-  });
+  const header = /except(?:\s+\w+(?:\s+as\s+\w+)?)?\s*:/g;
+  const findings: FakeLogicFinding[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = header.exec(content)) !== null) {
+    const end = scanEmptyBody(content, match.index + match[0].length, "except", match.index);
+    header.lastIndex = Math.max(header.lastIndex, end.index);
+    if (!end.empty) continue;
+    if (!hasIntentionalIgnore(content, match.index, end.index - match.index)) {
+      findings.push({
+        rule: "empty-catch",
+        line: lineAtIndex(content, match.index),
+        message: "Empty except block without justification",
+      });
+    }
+  }
+  return findings;
+}
+
+function scanEmptyBody(
+  content: string,
+  from: number,
+  kind: "catch" | "except",
+  headerStart = 0,
+): { empty: boolean; index: number } {
+  let i = from;
+  const headerLine = content.lastIndexOf("\n", headerStart - 1) + 1;
+  const headerIndent = headerStart - headerLine;
+  while (i < content.length) {
+    if (kind === "except" && content[i - 1] === "\n") {
+      const lineStart = i;
+      while (content[i] === " " || content[i] === "\t") i++;
+      if (content[i] !== "\n" && i - lineStart <= headerIndent) {
+        return { empty: true, index: lineStart };
+      }
+    }
+    if (kind === "catch" && content[i] === "}") return { empty: true, index: i + 1 };
+    if (kind === "except" && content[i] === "#") {
+      const newline = content.indexOf("\n", i + 1);
+      i = newline < 0 ? content.length : newline;
+      continue;
+    }
+    if (kind === "catch" && content.startsWith("//", i)) {
+      const newline = content.indexOf("\n", i + 2);
+      i = newline < 0 ? content.length : newline;
+      continue;
+    }
+    if (kind === "catch" && content.startsWith("/*", i)) {
+      const close = content.indexOf("*/", i + 2);
+      if (close < 0) return { empty: false, index: content.length };
+      i = close + 2;
+      continue;
+    }
+    if (content.startsWith("pass", i)) {
+      i += 4;
+      if (kind === "catch") {
+        while (/\s/.test(content[i] ?? "")) i++;
+        if (content[i] === ";") i++;
+      }
+      continue;
+    }
+    if (/\s/.test(content[i])) { i++; continue; }
+    return { empty: false, index: i };
+  }
+  return { empty: kind === "except", index: i };
 }
 
 function collectPattern(

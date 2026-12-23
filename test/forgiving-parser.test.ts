@@ -90,7 +90,7 @@ describe("repairJson", () => {
   });
 
   test("unclosed escaped quotes do not cause quadratic string repair", () => {
-    const source = `import { repairJson } from "./src/formats/forgiving-parser.ts";
+    const source = `import * as mod from "./src/formats/forgiving-parser.ts"; const repairJson = mod.repairJson ?? mod.default?.repairJson;
       repairJson('"' + '\\\\"'.repeat(40_000) + 'x\\n');`;
     const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
       cwd: process.cwd(), timeout: 1500, encoding: "utf8",

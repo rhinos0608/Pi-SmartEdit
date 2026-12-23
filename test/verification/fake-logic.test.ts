@@ -281,9 +281,49 @@ describe("oldContent suppression", () => {
 // ─── Regex fallback ──────────────────────────────────────────────────
 
 describe("regex fallback", () => {
+  it("bounds repeated comment delimiters in malformed catch and except bodies", () => {
+    for (const body of [
+      "catch(e){//" + "//".repeat(500) + "\n x}",
+      "catch(e){/*" + "*//*".repeat(500) + "x}",
+      "except:#" + "#".repeat(500) + "\n    handle()",
+      "except:" + "pass".repeat(500) + "x",
+      "catch(e){" + "pass".repeat(500) + "x}",
+    ]) {
+      const source = `import * as mod from "./src/verification/fake-logic.ts"; const checkFakeLogic = mod.checkFakeLogic ?? mod.default?.checkFakeLogic;
+        const result = await checkFakeLogic(${JSON.stringify(body)}, "/test/a.xyz", null);
+        if (result.findings.some(f => f.rule === "empty-catch")) process.exitCode = 1;`;
+      const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+        cwd: process.cwd(), timeout: 1500, encoding: "utf8",
+      });
+      assert.strictEqual(result.error, undefined, `${body.slice(0, 20)}: ${result.error}`);
+      assert.strictEqual(result.status, 0, `${body.slice(0, 20)}: ${result.stderr}`);
+    }
+  });
+
+  it("classifies fallback trivia, executable bodies, and following code", async () => {
+    const cases: Array<[string, number]> = [
+      ["catch(e){ }", 1], ["catch(e){pass ; // TODO\n/* note */ }", 1],
+      ["catch(e){/* intentional */}", 0], ["catch(e){// ignore\n}", 0],
+      ["catch(e){pass ; handle();}", 0], ["catch(e){/* */x}", 0],
+      ["catch(e){// }\n}", 1], ["catch(e){/* unclosed", 0],
+      ["catch(e){x} catch(f){/* TODO */}", 1],
+      ["catch(e){/*//*/pass ;}", 1],
+      ["except:pass", 1], ["except: # TODO\n    pass", 1],
+      ["except: # ignore\n    pass", 0], ["except: pass\n    handle()", 0],
+      ["except:\n    handle()", 0], ["except:\n    pass\nafter()", 1],
+      ["except:pass; handle()", 0], ["except:passpassx", 0],
+      ["except:\n    # TODO\n    pass\nafter()", 1],
+      ["except:\n    # TODO\n    pass\n    handle()", 0],
+      ["except:\n    handle()\nexcept:pass", 1],
+    ];
+    for (const [content, count] of cases) {
+      assertFindings(await check(content, "/test/a.xyz"), "empty-catch", count);
+    }
+  });
+
   it("bounds near-miss catch and except bodies", () => {
     for (const prefix of ["catch(e){", "except:"]) {
-      const source = `import { checkFakeLogic } from "./src/verification/fake-logic.ts";
+      const source = `import * as mod from "./src/verification/fake-logic.ts"; const checkFakeLogic = mod.checkFakeLogic ?? mod.default?.checkFakeLogic;
         await checkFakeLogic(${JSON.stringify(prefix + "pass ".repeat(200) + "x")}, "/test/a.xyz", null);`;
       const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
         cwd: process.cwd(), timeout: 1500, encoding: "utf8",
@@ -294,7 +334,7 @@ describe("regex fallback", () => {
   });
 
   it("bounds whitespace near a missing catch argument terminator", () => {
-    const source = `import { checkFakeLogic } from "./src/verification/fake-logic.ts";
+    const source = `import * as mod from "./src/verification/fake-logic.ts"; const checkFakeLogic = mod.checkFakeLogic ?? mod.default?.checkFakeLogic;
       await checkFakeLogic("catch(" + " ".repeat(36_000) + "x", "/test/a.xyz", null);`;
     const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
       cwd: process.cwd(), timeout: 1500, encoding: "utf8",

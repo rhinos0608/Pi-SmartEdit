@@ -8,7 +8,7 @@ test("Rust imports retain final binding and aliases", () => {
 });
 
 test("Rust import extraction bounds malformed colon paths", () => {
-  const source = `import { extractImports } from "./src/verification/patch-correctness-symbols.ts";
+  const source = `import * as mod from "./src/verification/patch-correctness-symbols.ts"; const extractImports = mod.extractImports ?? mod.default?.extractImports;
     extractImports("use " + "::".repeat(30) + "!", "rust");`;
   const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
     cwd: process.cwd(), timeout: 1500, encoding: "utf8",
