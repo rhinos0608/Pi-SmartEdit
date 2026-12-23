@@ -459,7 +459,7 @@ function extractRustImports(content: string, imports: Set<string>): void {
   // use foo::bar as baz → baz
   collectImportMatches(
     content,
-    /\buse\s+(?:\S+::)*(\w+)\s*(?:as\s+(\w+))?/g,
+    /\buse\s+(?:[^\s:]+::)*(\w+)\s*(?:as\s+(\w+))?/g,
     (m) => m[2] || m[1],
     imports,
   );

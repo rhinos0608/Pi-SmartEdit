@@ -3,6 +3,7 @@
  */
 import { describe, test } from "node:test";
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import {
   repairJson,
   repairToolCallJson,
@@ -86,6 +87,16 @@ describe("repairJson", () => {
     const started = performance.now();
     repairJson(input);
     assert.ok(performance.now() - started < 700, "malformed input must be processed within the bounded budget");
+  });
+
+  test("unclosed escaped quotes do not cause quadratic string repair", () => {
+    const source = `import { repairJson } from "./src/formats/forgiving-parser.ts";
+      repairJson('"' + '\\\\"'.repeat(40_000) + 'x\\n');`;
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+      cwd: process.cwd(), timeout: 1500, encoding: "utf8",
+    });
+    assert.strictEqual(result.error, undefined, String(result.error));
+    assert.strictEqual(result.status, 0, result.stderr);
   });
 
   test("strategy 0: as-is valid JSON", () => {

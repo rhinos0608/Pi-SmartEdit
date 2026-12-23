@@ -293,6 +293,21 @@ describe("regex fallback", () => {
     }
   });
 
+  it("bounds whitespace near a missing catch argument terminator", () => {
+    const source = `import { checkFakeLogic } from "./src/verification/fake-logic.ts";
+      await checkFakeLogic("catch(" + " ".repeat(36_000) + "x", "/test/a.xyz", null);`;
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+      cwd: process.cwd(), timeout: 1500, encoding: "utf8",
+    });
+    assert.strictEqual(result.error, undefined, String(result.error));
+    assert.strictEqual(result.status, 0, result.stderr);
+  });
+
+  it("retains optional whitespace before a catch pass semicolon", async () => {
+    assertFindings(await check("catch(e){pass ;}", "/test/a.xyz"), "empty-catch", 1);
+    assertFindings(await check("catch(e){pass \n ;}", "/test/a.xyz"), "empty-catch", 1);
+  });
+
   it("detects empty catch on unsupported extension", async () => {
     const result = await check(
       "try { foo(); } catch (e) {}\nif (true) { bar(); }\n",
