@@ -503,7 +503,7 @@ function collectLiteralConditionFallback(content: string, isPy: boolean): FakeLo
 }
 
 function collectCatchFallback(content: string): FakeLogicFinding[] {
-  const catchRe = /catch\s*\(\s*(?:[^)]*)\s*\)\s*\{(?:\s*(?:\/\/[^\n]*|\/\*[\s\S]*?\*\/|pass\s*;?)\s*)*\}/g;
+  const catchRe = /catch\s*\(\s*[^)]*\)\s*\{(?:\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/|pass;?)*\}/g;
   return collectPattern(content, catchRe, (_match, index, full) => {
     if (hasIntentionalIgnore(content, index, full.length)) return null;
     return {
@@ -515,7 +515,7 @@ function collectCatchFallback(content: string): FakeLogicFinding[] {
 }
 
 function collectExceptFallback(content: string): FakeLogicFinding[] {
-  const exceptRe = /except(?:\s+\w+(?:\s+as\s+\w+)?)?\s*:(?:\s*(?:#[^\n]*|pass)\s*)*(?=\n|$)/g;
+  const exceptRe = /except(?:\s+\w+(?:\s+as\s+\w+)?)?\s*:(?:\s|#[^\n]*|pass)*(?=\n|$)/g;
   return collectPattern(content, exceptRe, (_match, index, full) => {
     if (hasIntentionalIgnore(content, index, full.length)) return null;
     return {

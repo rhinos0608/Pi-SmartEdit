@@ -81,6 +81,13 @@ describe("findFuzzyKey", () => {
 // ─── repairJson Tests ────────────────────────────────────────────────
 
 describe("repairJson", () => {
+  test("unclosed brackets do not cause quadratic block extraction", () => {
+    const input = "[".repeat(40_000);
+    const started = performance.now();
+    repairJson(input);
+    assert.ok(performance.now() - started < 700, "malformed input must be processed within the bounded budget");
+  });
+
   test("strategy 0: as-is valid JSON", () => {
     const result = repairJson('{"path": "file.ts", "edits": [{"oldText": "a", "newText": "b"}]}');
     assert.ok(result.value !== undefined);

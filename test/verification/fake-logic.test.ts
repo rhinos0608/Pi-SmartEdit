@@ -4,6 +4,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import { checkFakeLogic, type FakeLogicResult } from "../../src/verification/fake-logic.js";
 
 // ─── Helpers ─────────────────────────────────────────────────────────
@@ -280,6 +281,18 @@ describe("oldContent suppression", () => {
 // ─── Regex fallback ──────────────────────────────────────────────────
 
 describe("regex fallback", () => {
+  it("bounds near-miss catch and except bodies", () => {
+    for (const prefix of ["catch(e){", "except:"]) {
+      const source = `import { checkFakeLogic } from "./src/verification/fake-logic.ts";
+        await checkFakeLogic(${JSON.stringify(prefix + "pass ".repeat(200) + "x")}, "/test/a.xyz", null);`;
+      const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+        cwd: process.cwd(), timeout: 1500, encoding: "utf8",
+      });
+      assert.strictEqual(result.error, undefined, `${prefix}: ${result.error}`);
+      assert.strictEqual(result.status, 0, `${prefix}: ${result.stderr}`);
+    }
+  });
+
   it("detects empty catch on unsupported extension", async () => {
     const result = await check(
       "try { foo(); } catch (e) {}\nif (true) { bar(); }\n",

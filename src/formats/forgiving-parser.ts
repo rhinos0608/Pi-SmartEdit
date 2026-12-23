@@ -180,17 +180,19 @@ export function repairJson(
   // Strategy 5: Extract first { ... } or [ ... ] block.
   // Try array first — more specific and prevents inner object from
   // matching when the outer structure is an array.
-  const arrMatch = trimmed.match(/(\[[\s\S]*\])/);
-  if (arrMatch) {
+  const arrayStart = trimmed.indexOf("[");
+  const arrayEnd = trimmed.lastIndexOf("]");
+  if (arrayStart !== -1 && arrayEnd > arrayStart) {
     try {
-      const value = parseJson(arrMatch[1]);
+      const value = parseJson(trimmed.slice(arrayStart, arrayEnd + 1));
       return { value: applyFuzzyKeys(value, knownSchema, renames), strategy: 5, fuzzyKeysApplied: Object.keys(renames).length > 0, fuzzyRenames: renames };
     } catch { /* fall through */ }
   }
-  const objMatch = trimmed.match(/(\{[\s\S]*\})/);
-  if (objMatch) {
+  const objectStart = trimmed.indexOf("{");
+  const objectEnd = trimmed.lastIndexOf("}");
+  if (objectStart !== -1 && objectEnd > objectStart) {
     try {
-      const value = parseJson(objMatch[1]);
+      const value = parseJson(trimmed.slice(objectStart, objectEnd + 1));
       return { value: applyFuzzyKeys(value, knownSchema, renames), strategy: 5, fuzzyKeysApplied: Object.keys(renames).length > 0, fuzzyRenames: renames };
     } catch { /* fall through */ }
   }
