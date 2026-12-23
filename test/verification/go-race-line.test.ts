@@ -5,7 +5,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-for (const separator of ["/", "\\\\"]) test(`Go race diagnostics bound malformed ${JSON.stringify(separator)} filename prefixes`, () => {
+for (const separator of ["/", "\\\\"]) test(`Go race diagnostics bound malformed ${JSON.stringify(separator)} filename prefixes`, { skip: process.platform === "win32" ? "POSIX fake-go executable fixture" : undefined }, () => {
   const dir = mkdtempSync(join(tmpdir(), "smartedit-go-race-"));
   try {
     mkdirSync(join(dir, "bin"));
