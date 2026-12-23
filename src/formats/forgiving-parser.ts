@@ -122,6 +122,31 @@ function findFuzzyKey(
   return bestMatch;
 }
 
+// A failed quote candidate can contain many other candidate quotes. Cache the
+// first valid closer at every offset so malformed escaped strings stay linear.
+function escapeLiteralNewlinesInQuotedStrings(input: string): string {
+  if (!input.includes("\n") && !input.includes("\r")) return input;
+  const closes = new Uint32Array(input.length + 2); // 0 means no closer; otherwise index + 1
+  for (let i = input.length - 1; i >= 0; i--) {
+    closes[i] = input[i] === '"' ? i + 1
+      : input[i] === "\\" ? (i + 1 < input.length ? closes[i + 2] : 0)
+      : closes[i + 1];
+  }
+  const parts: string[] = [];
+  let last = 0;
+  for (let start = input.indexOf('"'); start !== -1; start = input.indexOf('"', start)) {
+    const end = closes[start + 1] - 1;
+    if (end < start) { start++; continue; }
+    const match = input.slice(start, end + 1);
+    if (match.includes("\n") || match.includes("\r")) {
+      parts.push(input.slice(last, start), match.replace(/\r?\n/g, "\\n").replace(/\r/g, "\\r"));
+      last = end + 1;
+    }
+    start = end + 1;
+  }
+  return parts.length ? parts.join("") + input.slice(last) : input;
+}
+
 /**
  * Attempt to repair a malformed JSON string using all available strategies.
  *
@@ -180,32 +205,26 @@ export function repairJson(
   // Strategy 5: Extract first { ... } or [ ... ] block.
   // Try array first — more specific and prevents inner object from
   // matching when the outer structure is an array.
-  const arrMatch = trimmed.match(/(\[[\s\S]*\])/);
-  if (arrMatch) {
+  const arrayStart = trimmed.indexOf("[");
+  const arrayEnd = trimmed.lastIndexOf("]");
+  if (arrayStart !== -1 && arrayEnd > arrayStart) {
     try {
-      const value = parseJson(arrMatch[1]);
+      const value = parseJson(trimmed.slice(arrayStart, arrayEnd + 1));
       return { value: applyFuzzyKeys(value, knownSchema, renames), strategy: 5, fuzzyKeysApplied: Object.keys(renames).length > 0, fuzzyRenames: renames };
     } catch { /* fall through */ }
   }
-  const objMatch = trimmed.match(/(\{[\s\S]*\})/);
-  if (objMatch) {
+  const objectStart = trimmed.indexOf("{");
+  const objectEnd = trimmed.lastIndexOf("}");
+  if (objectStart !== -1 && objectEnd > objectStart) {
     try {
-      const value = parseJson(objMatch[1]);
+      const value = parseJson(trimmed.slice(objectStart, objectEnd + 1));
       return { value: applyFuzzyKeys(value, knownSchema, renames), strategy: 5, fuzzyKeysApplied: Object.keys(renames).length > 0, fuzzyRenames: renames };
     } catch { /* fall through */ }
   }
 
   // Strategy 6: Fix literal newlines inside string values
   try {
-    const repaired = trimmed.replace(
-      /"(?:[^"\\]|\\.)*"/gs,
-      (match) => {
-        if (match.includes("\n") || match.includes("\r")) {
-          return match.replace(/\r?\n/g, "\\n").replace(/\r/g, "\\r");
-        }
-        return match;
-      },
-    );
+    const repaired = escapeLiteralNewlinesInQuotedStrings(trimmed);
     if (repaired !== trimmed) {
       const value = parseJson(repaired);
       return { value: applyFuzzyKeys(value, knownSchema, renames), strategy: 6, fuzzyKeysApplied: Object.keys(renames).length > 0, fuzzyRenames: renames };
