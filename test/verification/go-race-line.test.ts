@@ -24,7 +24,7 @@ for (const separator of ["/", "\\\\"]) test(`Go race diagnostics bound malformed
       if (!(await tool.canRun(input))) throw Error("Go fixture was not selected");
       const results = await tool.run(input);
       if (results[0].status !== "failed" || results[0].diagnostics[0]?.range?.start.line !== 41 ||
-          results[0].diagnostics[0]?.range?.start.character !== 9) throw Error("Missing Go failure range");`; 
+          results[0].diagnostics[0]?.range?.start.character !== 9) throw Error("Missing Go failure range");`;
     const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
       cwd: process.cwd(), timeout: 1500, encoding: "utf8",
       env: { ...process.env, FIXTURE: dir, SEPARATOR: separator, PATH: `${join(dir, "bin")}:${process.env.PATH ?? ""}` },
