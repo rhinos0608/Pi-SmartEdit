@@ -954,6 +954,8 @@ test("isolated git worktrees keep read authority and relative writes scoped per 
   const git = (...args: string[]) => execFileSync("git", args, { cwd: parent, stdio: "pipe" });
   mkdirSync(parent);
   git("init", "-q");
+  // Keep the fixture bytes stable even when Windows Git defaults to CRLF.
+  git("config", "core.autocrlf", "false");
   writeFileSync(join(parent, "a.txt"), content);
   git("add", "a.txt");
   git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
