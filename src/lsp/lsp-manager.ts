@@ -387,7 +387,7 @@ export class LSPManager {
 
     const promise = Promise.resolve()
       .then(() => this.probeExecutable(commandPath, probeArgs))
-      .catch((err) => ({
+      .catch((err: unknown) => ({
         ok: false,
         reason: err instanceof Error ? err.message : String(err),
       }));

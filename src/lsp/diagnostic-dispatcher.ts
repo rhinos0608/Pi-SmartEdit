@@ -507,7 +507,7 @@ async function checkPythonCandidateSyntax(
       const result = await safeSpawnAsync(command, ["-I", "-c", script, target], { cwd, timeout: 10000 });
       if (result.status !== 0) continue;
       try {
-        const parsed = JSON.parse(result.stdout) as { ok: boolean; message?: string; line?: number; column?: number };
+        const parsed = JSON.parse(result.stdout) as { ok: unknown; message?: string; line?: number; column?: number };
         if (parsed.ok === true) return { diagnostics: [], source: "python-ast", status: "confirmed" };
         if (parsed.ok === false && typeof parsed.message === "string") {
           const line = Math.max(0, (parsed.line ?? 1) - 1);
