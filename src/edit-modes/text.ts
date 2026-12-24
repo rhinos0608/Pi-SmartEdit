@@ -39,7 +39,7 @@ export const TEXT_EDIT_PARAMETERS = {
 } as const;
 
 export const TEXT_EDIT_DESCRIPTION =
-    "Apply text edits to files gated by workspace evidence. Existing files require prior strong read authority; new files may use empty-file semantics. Provide a `path` and a list of `edits` with `oldText`/`newText`; each edit may carry its own `path`. Copy `oldText` from read output without any line-number prefixes. Freshness and coverage are validated automatically; returns a discriminated lifecycle result (applied | rejected | failed). Use patch to transform or generate content; when existing content should be preserved and relocated/reused, prefer transfer.";
+    "Atomic text edits. Existing files need fresh strong read coverage. New files may start empty. Supply path and edits (per-edit path overrides). Copy exact oldText without line numbers, replace with newText. Prefer transfer for verbatim reuse. Returns applied/rejected/failed.";
 
 const TEXT_ITEM_UNSUPPORTED_KEYS = new Set(["hashline", "lineRange", "target"]);
 

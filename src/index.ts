@@ -82,6 +82,8 @@ import {
 } from "./extension/post-lanes.js";
 
 import { registerTransferTool } from "./extension/register-transfer.js";
+import { loadConfig } from "./config/schema.js";
+import { hashlinePrompt } from "./extension/hashline-prompt.js";
 import { registerWorkspaceEditRpc } from "./extension/register-workspace-edit-rpc.js";
 import {
   registerEditTool,
@@ -94,6 +96,18 @@ import {
 export default function smartEdit(pi: ExtensionAPI) {
   /** Per-extension, per-session state (singletons consolidated in ./extension/session.js). */
   const session = createSessionState();
+  const anchorGuidance = hashlinePrompt(loadConfig());
+  if (anchorGuidance) {
+    pi.on("before_agent_start", (event) => {
+      // Use a stable named section, rather than accumulating prompt text each turn.
+      if (event.systemPromptOptions && event.systemPromptOptions.forceSystemPrompt === undefined) {
+        event.systemPromptOptions.sections.smartedit_hashline = anchorGuidance;
+      } else if (!event.systemPrompt.includes(anchorGuidance)) {
+        return { systemPrompt: event.systemPrompt + "\n\n" + anchorGuidance };
+      }
+      return undefined;
+    });
+  }
 
   const buildMutationEvidence = (
     paths: string[],
@@ -119,8 +133,8 @@ export default function smartEdit(pi: ExtensionAPI) {
   });
 
   // ── Populate read cache on every successful read ──
-  pi.on("tool_result", async (event, _ctx) => {
-    const toolCwd = process.cwd();
+  pi.on("tool_result", async (event, ctx) => {
+    const toolCwd = ctx?.cwd ?? session.currentCwd ?? process.cwd();
 
     // Release the claim on a failed mutation — SmartEdit only owns
     // diagnostics for mutations that actually succeeded.

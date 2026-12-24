@@ -75,18 +75,22 @@ describe("patch-correctness golden: syntax sanity", () => {
 });
 
 describe("patch-correctness golden: zero-value placeholders", () => {
-  it("flags new return 0 where old returned non-zero", () => {
+  it("does not flag return 0 where old returned non-zero (policy: valid count change)", () => {
     const oldContent = "function f() {\n  return 42;\n}\n";
     const newContent = "function f() {\n  return 0;\n}\n";
     const r = checkPatchCorrectness(oldContent, newContent, "typescript");
-    assert.strictEqual(r.checks.zeroValuePlaceholders.passed, false);
-    assert.match(r.checks.zeroValuePlaceholders.details, /likely placeholder/);
+    assert.strictEqual(r.checks.zeroValuePlaceholders.passed, true);
+    assert.match(r.checks.zeroValuePlaceholders.details, /disabled/);
+    assert.strictEqual(r.passed, true);
+    assert.deepStrictEqual(r.warnings, []);
   });
 
-  it("passes when no old content to compare", () => {
-    const r = checkPatchCorrectness("", "function f() {\n  return 0;\n}\n", "typescript");
+  it("does not flag assignments changed to 0", () => {
+    const oldContent = "export function count() {\n  let n = 5;\n  return n;\n}\n";
+    const newContent = "export function count() {\n  let n = 0;\n  return n;\n}\n";
+    const r = checkPatchCorrectness(oldContent, newContent, "typescript");
     assert.strictEqual(r.checks.zeroValuePlaceholders.passed, true);
-    assert.match(r.checks.zeroValuePlaceholders.details, /No old content/);
+    assert.strictEqual(r.passed, true);
   });
 });
 
@@ -106,7 +110,9 @@ describe("patch-correctness golden: warning order + assembly", () => {
       "zeroValuePlaceholders",
     ];
     const filtered = names.filter((n) => expected.includes(n));
-    assert.deepStrictEqual(filtered, ["unbalancedDelimiters", "zeroValuePlaceholders"]);
+    // zeroValuePlaceholders is disabled by policy — only the delimiter
+    // warning survives for this content.
+    assert.deepStrictEqual(filtered, ["unbalancedDelimiters"]);
     assert.strictEqual(r.passed, false);
   });
 

@@ -1,11 +1,15 @@
 /**
  * Delimiter-balance and syntax-sanity checks for patch correctness.
  *
- * Owns character/word counting, unclosed-string detection, missing-
- * semicolon heuristics, and the two checks built on them.
+ * Delimiter counting is token-aware (via the scanner): delimiters inside
+ * strings, comments, template literals, and regex literals are not counted,
+ * and an edit is only flagged when it *worsens* the pre-edit balance — so
+ * repairing a pre-existing imbalance is not reported, and pre-existing
+ * imbalance is not re-flagged.
  */
 import { STANDARD_DELIMITERS } from "./patch-correctness-config.js";
 import type { LangConfig } from "./patch-correctness-config.js";
+import { scanContent, type ScanResult } from "./patch-correctness-scanner.js";
 
 export interface PatchCheck {
   passed: boolean;
@@ -13,47 +17,53 @@ export interface PatchCheck {
 }
 
 /**
- * 1. Unbalanced delimiters: count braces, brackets, parens in old vs new.
- *    If the delta between old and new differs for open vs close, flag it.
+ * 1. Unbalanced delimiters: token-aware code-context counts in old vs new.
+ *    Flag only when the edit makes the imbalance strictly worse
+ *    (|new imbalance| > |old imbalance|). Delimiters inside strings,
+ *    comments, templates, and regex literals are excluded, and a pre-existing
+ *    imbalance that the edit repairs is not reported.
  */
 export function checkUnbalancedDelimiters(
   oldContent: string,
   newContent: string,
   config: LangConfig,
+  preScanned?: { oldScan: ScanResult; newScan: ScanResult },
 ): PatchCheck {
   const issues: string[] = [];
 
-  // Character-based delimiters
+  const oldScan = preScanned?.oldScan ?? scanContent(oldContent, config);
+  const newScan = preScanned?.newScan ?? scanContent(newContent, config);
+
   for (const pair of STANDARD_DELIMITERS) {
-    const oldOpen = countChar(oldContent, pair.open);
-    const oldClose = countChar(oldContent, pair.close);
-    const newOpen = countChar(newContent, pair.open);
-    const newClose = countChar(newContent, pair.close);
+    const oldOpen = oldScan.delimiters.get(pair.open)?.open ?? 0;
+    const oldClose = oldScan.delimiters.get(pair.close)?.close ?? 0;
+    const newOpen = newScan.delimiters.get(pair.open)?.open ?? 0;
+    const newClose = newScan.delimiters.get(pair.close)?.close ?? 0;
+    const oldImb = oldOpen - oldClose;
+    const newImb = newOpen - newClose;
 
-    const deltaOpen = newOpen - oldOpen;
-    const deltaClose = newClose - oldClose;
-
-    if (deltaOpen !== deltaClose) {
+    if (Math.abs(newImb) > Math.abs(oldImb)) {
       const label = pair.open + pair.close;
       issues.push(
-        `${label}: edit adds ${deltaOpen} opening and ${deltaClose} closing (unbalanced by ${Math.abs(deltaOpen - deltaClose)})`,
+        `${label}: post-edit content is unbalanced by ${Math.abs(newImb)} (pre-edit ${oldImb === 0 ? "was balanced" : `was unbalanced by ${Math.abs(oldImb)}`})`,
       );
     }
   }
 
-  // Keyword-based delimiters (begin/end etc.)
+  // Keyword-based delimiters (begin/end etc.) on the code-only view so
+  // prose in comments/strings cannot masquerade as keywords.
   for (const pair of config.keywordPairs) {
-    const oldOpen = countWord(oldContent, pair.open);
-    const oldClose = countWord(oldContent, pair.close);
-    const newOpen = countWord(newContent, pair.open);
-    const newClose = countWord(newContent, pair.close);
+    const oldOpen = countWord(oldScan.code, pair.open);
+    const oldClose = countWord(oldScan.code, pair.close);
+    const newOpen = countWord(newScan.code, pair.open);
+    const newClose = countWord(newScan.code, pair.close);
 
-    const deltaOpen = newOpen - oldOpen;
-    const deltaClose = newClose - oldClose;
+    const oldImb = oldOpen - oldClose;
+    const newImb = newOpen - newClose;
 
-    if (deltaOpen !== deltaClose) {
+    if (Math.abs(newImb) > Math.abs(oldImb)) {
       issues.push(
-        `${pair.open}/${pair.close}: edit adds ${deltaOpen} "${pair.open}" and ${deltaClose} "${pair.close}" (unbalanced by ${Math.abs(deltaOpen - deltaClose)})`,
+        `${pair.open}/${pair.close}: post-edit content is unbalanced by ${Math.abs(newImb)} (pre-edit ${oldImb === 0 ? "was balanced" : `was unbalanced by ${Math.abs(oldImb)}`})`,
       );
     }
   }
@@ -65,31 +75,106 @@ export function checkUnbalancedDelimiters(
 }
 
 /**
- * 5. Syntax sanity: detect obvious syntax errors like unclosed strings,
- *    template literals, or (for semicolon-required languages) missing
- *    semicolons on non-block statements.
+ * Strip comments from source content, preserving string/template literals.
+ *
+ * Comment characters are replaced with spaces (newlines preserved so line
+ * numbering stays intact). String and template literals are tracked with a
+ * state machine so quotes inside strings (e.g. "https://..." or "don't")
+ * are never mistaken for comment starts. When the language config carries no
+ * comment tokens, the content is returned unchanged.
+ *
+ * Known limitation: regex literals containing `//` or quote characters can
+ * still confuse the scanner — the checks built on this are advisory only.
+ */
+export function stripComments(content: string, config: LangConfig): string {
+  const line = config.lineComment;
+  const blockOpen = config.blockCommentOpen;
+  const blockClose = config.blockCommentClose;
+  if (!line && !blockOpen && !blockClose) return content;
+
+  const out = content.split("");
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let i = 0;
+
+  const blank = (from: number, to: number): void => {
+    for (let k = from; k < to && k < out.length; k++) {
+      if (out[k] !== "\n") out[k] = " ";
+    }
+  };
+
+  while (i < content.length) {
+    const ch = content[i];
+
+    if (inSingle || inDouble || inTemplate) {
+      if (ch === "\\") { i += 2; continue; }
+      if (inSingle && ch === "'") inSingle = false;
+      else if (inDouble && ch === '"') inDouble = false;
+      else if (inTemplate && ch === "`") inTemplate = false;
+      i++;
+      continue;
+    }
+
+    if (ch === "'") { inSingle = true; i++; continue; }
+    if (ch === '"') { inDouble = true; i++; continue; }
+    if (ch === "`") { inTemplate = true; i++; continue; }
+
+    if (line && content.startsWith(line, i)) {
+      let end = content.indexOf("\n", i);
+      if (end === -1) end = content.length;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (blockOpen && content.startsWith(blockOpen, i)) {
+      const closeIdx = blockClose ? content.indexOf(blockClose, i + blockOpen.length) : -1;
+      const end = closeIdx === -1 || !blockClose ? content.length : closeIdx + blockClose.length;
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    i++;
+  }
+
+  return out.join("");
+}
+
+/**
+ * 5. Syntax sanity: token-aware unclosed-literal detection plus optional
+ *    parser-derived findings (tree-sitter ERROR nodes / malformed operands)
+ *    supplied by the facade when AST analysis is available.
  */
 export function checkSyntaxSanity(
   content: string,
   config: LangConfig,
+  options?: { scanned?: ScanResult; parserIssues?: string[] },
 ): PatchCheck {
   const issues: string[] = [];
 
-  // ── Unclosed string literals ──
-  const unclosed = findUnclosedStrings(content);
+  const scanned = options?.scanned ?? scanContent(content, config);
+
+  // ── Unclosed string literals (token-aware: comments/templates/regex safe) ──
+  const unclosed: string[] = [];
+  if (scanned.unclosedSingle) unclosed.push("single-quoted (')");
+  if (scanned.unclosedDouble) unclosed.push('double-quoted (")');
   if (unclosed.length > 0) {
     issues.push(`Unclosed string literals: ${unclosed.join(", ")}`);
   }
 
-  // ── Unclosed template literals (JS/TS) ──
-  const backtickCount = countChar(content, "`");
-  if (backtickCount % 2 !== 0) {
+  // ── Unclosed template literals ──
+  if (scanned.unclosedTemplate) {
     issues.push("Unclosed template literal (backtick)");
+  }
+
+  // ── Parser-detected syntax errors (AST path, when available) ──
+  if (options?.parserIssues && options.parserIssues.length > 0) {
+    issues.push(`Parser-detected syntax errors: ${options.parserIssues.join("; ")}`);
   }
 
   // ── Missing semicolons (for languages that require them) ──
   if (config.requiresSemicolons) {
-    const missing = findMissingSemicolons(content);
+    const missing = findMissingSemicolons(scanned.code);
     if (missing > 0) {
       issues.push(`Possibly missing semicolons on ${missing} statement(s)`);
     }
@@ -127,13 +212,19 @@ export function countWord(s: string, word: string): number {
  * Find unclosed string literals. Returns list of string types that appear
  * unclosed (single-quote, double-quote).
  *
- * Handles escaped quotes and multi-line strings. Uses a simple single-pass
+ * Handles escaped quotes, template literals (quotes inside templates are
+ * literal characters), and multi-line strings. Uses a simple single-pass
  * state machine.
+ *
+ * Limitation: `${...}` interpolation nesting inside template literals is not
+ * tracked — a quote inside an interpolation is treated as literal template
+ * text. Advisory-only heuristic.
  */
 export function findUnclosedStrings(content: string): string[] {
   const unclosed: string[] = [];
   let inSingle = false;
   let inDouble = false;
+  let inTemplate = false;
   let i = 0;
 
   while (i < content.length) {
@@ -141,8 +232,14 @@ export function findUnclosedStrings(content: string): string[] {
 
     // Inside a literal, a backslash escapes the next character: consume
     // both together so an escaped backslash cannot suppress the quote.
-    if ((inSingle || inDouble) && ch === "\\") {
+    if ((inSingle || inDouble || inTemplate) && ch === "\\") {
       i += 2;
+      continue;
+    }
+
+    if (inTemplate) {
+      if (ch === "`") inTemplate = false;
+      i++;
       continue;
     }
 
@@ -150,6 +247,8 @@ export function findUnclosedStrings(content: string): string[] {
       inSingle = !inSingle;
     } else if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
+    } else if (ch === "`") {
+      inTemplate = true;
     }
 
     i++;
@@ -157,6 +256,9 @@ export function findUnclosedStrings(content: string): string[] {
 
   if (inSingle) unclosed.push("single-quoted (')");
   if (inDouble) unclosed.push('double-quoted (")');
+  // NOTE: an open template at EOF is reported separately by checkSyntaxSanity
+  // via backtick parity ("Unclosed template literal"), so it is not repeated
+  // here.
 
   return unclosed;
 }

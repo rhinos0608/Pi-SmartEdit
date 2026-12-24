@@ -11,12 +11,23 @@ import { delimiter } from "path";
 import { resolve } from "path";
 
 import { LSPConnection } from "./lsp-connection";
-import { buildSpawnTargets } from "./spawn-utils.js";
+import { buildSpawnTargets, safeSpawnAsync } from "./spawn-utils.js";
 
 export interface ServerConfig {
   command: string;
   args: string[];
   languageIds: string[];
+  /**
+   * Optional arguments used to verify the resolved executable actually runs
+   * (for example an interpreter/shim with a missing component). When omitted,
+   * discovery keeps its historical access(X_OK)-only behavior.
+   */
+  probeArgs?: string[];
+}
+
+export interface ExecutableProbeResult {
+  ok: boolean;
+  reason?: string;
 }
 
 export interface ManagedLSPConnection {
@@ -33,6 +44,9 @@ export interface LSPManagerOptions {
   serverConfigs?: ServerConfig[];
   connectionFactory?: (command: string, args: string[]) => ManagedLSPConnection;
   findExecutable?: (command: string) => Promise<string | null>;
+  probeExecutable?: (commandPath: string, args: string[]) => Promise<ExecutableProbeResult>;
+  probeTimeoutMs?: number;
+  startupFailureCooldownMs?: number;
 }
 
 export interface LSPServerHealth {
@@ -40,6 +54,8 @@ export interface LSPServerHealth {
   active: boolean;
   running: boolean;
   command?: string;
+  /** Last discovery/probe/startup failure reason, when one is recorded. */
+  lastError?: string;
 }
 
 export class LSPManager {
@@ -50,6 +66,12 @@ export class LSPManager {
   private connectionFactory: (command: string, args: string[]) => ManagedLSPConnection;
   private findExecutableOverride?: (command: string) => Promise<string | null>;
   private pendingServers = new Map<string, Promise<ManagedLSPConnection | null>>();
+  private probeExecutable: (commandPath: string, args: string[]) => Promise<ExecutableProbeResult>;
+  private probeTimeoutMs: number;
+  private startupFailureCooldownMs: number;
+  private probeCache = new Map<string, { promise: Promise<ExecutableProbeResult>; expiresAt: number }>();
+  private startupFailures = new Map<string, { until: number }>();
+  private lastFailureReasons = new Map<string, string>();
 
   private static readonly SERVER_CONFIGS: ServerConfig[] = [
     {
@@ -84,8 +106,10 @@ export class LSPManager {
     },
     {
       command: "rust-analyzer",
-      args: ["--stdio"],
+      // rust-analyzer speaks stdio by default and rejects --stdio (exit 2).
+      args: [],
       languageIds: ["rust"],
+      probeArgs: ["--version"],
     },
     {
       command: "gopls",
@@ -164,6 +188,9 @@ export class LSPManager {
     this.serverConfigs = options.serverConfigs ?? LSPManager.SERVER_CONFIGS;
     this.connectionFactory = options.connectionFactory ?? ((command, args) => new LSPConnection(command, args));
     this.findExecutableOverride = options.findExecutable;
+    this.probeExecutable = options.probeExecutable ?? ((commandPath, args) => this.defaultProbe(commandPath, args));
+    this.probeTimeoutMs = options.probeTimeoutMs ?? 3000;
+    this.startupFailureCooldownMs = Math.max(0, options.startupFailureCooldownMs ?? 30_000);
   }
 
   async getServer(languageId: string): Promise<ManagedLSPConnection | null> {
@@ -182,30 +209,68 @@ export class LSPManager {
       await this.removeServer(languageId);
     }
 
+    const cachedFailure = this.startupFailures.get(languageId);
+    if (cachedFailure) {
+      if (cachedFailure.until > Date.now()) return null;
+      this.startupFailures.delete(languageId);
+    }
+
     const configs = this.serverConfigs.filter((config) =>
       config.languageIds.includes(languageId),
     );
     if (configs.length === 0) return null;
 
+    let lastReason: string | undefined;
+    let attemptedStartup = false;
+
     for (const config of configs) {
       const commandPath = await this.findExecutable(config.command);
-      if (!commandPath) continue;
+      if (!commandPath) {
+        lastReason ??= `executable "${config.command}" not found on PATH`;
+        continue;
+      }
 
       const args = this.resolveArgs(config);
-      if (!args) continue;
+      if (!args) {
+        lastReason ??= `arguments for "${config.command}" could not be resolved`;
+        continue;
+      }
+
+      if (config.probeArgs?.length) {
+        attemptedStartup = true;
+        const probe = await this.probeConfig(config, commandPath);
+        if (!probe.ok) {
+          lastReason = `"${config.command}" at ${commandPath} failed probe: ${probe.reason ?? "unknown error"}`;
+          console.warn(`[smart-edit] Skipping LSP server "${config.command}": ${probe.reason ?? "probe failed"}`);
+          continue;
+        }
+      }
 
       let conn: ManagedLSPConnection | null = null;
       try {
+        attemptedStartup = true;
         conn = this.connectionFactory(commandPath, args);
         await conn.initialize(this.rootUri);
         this.connections.set(languageId, conn);
         this.connectionConfigs.set(languageId, config);
+        this.startupFailures.delete(languageId);
+        this.lastFailureReasons.delete(languageId);
         return conn;
       } catch (err) {
+        lastReason = `failed to start "${config.command}": ${err instanceof Error ? err.message : String(err)}`;
         console.warn(`[smart-edit] Failed to start LSP server "${config.command}":`, err);
         if (conn) {
           await conn.shutdown().catch(() => undefined);
         }
+      }
+    }
+
+    if (lastReason) {
+      this.lastFailureReasons.set(languageId, lastReason);
+      if (attemptedStartup && languageId === "rust") {
+        this.startupFailures.set(languageId, {
+          until: Date.now() + this.startupFailureCooldownMs,
+        });
       }
     }
 
@@ -221,6 +286,11 @@ export class LSPManager {
     const existing = this.connections.get(languageId);
     this.connections.delete(languageId);
     this.connectionConfigs.delete(languageId);
+    this.startupFailures.delete(languageId);
+    this.lastFailureReasons.delete(languageId);
+    // Explicit removal/restart is the recovery boundary: allow discovery and
+    // probing to run fresh (for example after a rustup component is installed).
+    this.probeCache.clear();
     if (existing) {
       await existing.shutdown().catch(() => undefined);
     }
@@ -234,25 +304,48 @@ export class LSPManager {
   }
 
   async hasSuitableServer(languageId: string): Promise<boolean> {
+    const cachedFailure = this.startupFailures.get(languageId);
+    if (cachedFailure) {
+      if (cachedFailure.until > Date.now()) return false;
+      this.startupFailures.delete(languageId);
+    }
+
     const configs = this.serverConfigs.filter((config) =>
       config.languageIds.includes(languageId),
     );
 
+    let lastReason: string | undefined;
     for (const config of configs) {
       if (!this.resolveArgs(config)) continue;
-      if (await this.findExecutable(config.command)) return true;
+      const commandPath = await this.findExecutable(config.command);
+      if (!commandPath) {
+        lastReason ??= `executable "${config.command}" not found on PATH`;
+        continue;
+      }
+      if (config.probeArgs?.length) {
+        const probe = await this.probeConfig(config, commandPath);
+        if (!probe.ok) {
+          lastReason = `"${config.command}" at ${commandPath} failed probe: ${probe.reason ?? "unknown error"}`;
+          continue;
+        }
+      }
+      this.lastFailureReasons.delete(languageId);
+      return true;
     }
+    if (lastReason) this.lastFailureReasons.set(languageId, lastReason);
     return false;
   }
 
   getServerHealth(languageId: string): LSPServerHealth {
     const connection = this.connections.get(languageId);
     const config = this.connectionConfigs.get(languageId);
+    const lastError = this.lastFailureReasons.get(languageId);
     return {
       languageId,
       active: Boolean(connection),
       running: connection ? this.isConnectionRunning(connection) : false,
       command: config?.command,
+      ...(lastError !== undefined ? { lastError } : {}),
     };
   }
 
@@ -262,16 +355,62 @@ export class LSPManager {
       shutdowns.push(this.removeServer(languageId));
     }
     await Promise.all(shutdowns);
+    this.probeCache.clear();
+    this.startupFailures.clear();
+    this.lastFailureReasons.clear();
   }
 
   private resolveArgs(config: ServerConfig): string[] | null {
-    if (!config.languageIds.includes("java")) return [...config.args];
+    return this.resolveArgList(config, config.args);
+  }
+
+  private resolveArgList(config: ServerConfig, rawArgs: string[]): string[] | null {
+    if (!config.languageIds.includes("java")) return [...rawArgs];
     const jdtLsJar = process.env.JDT_LS_JAR;
-    if (!jdtLsJar && config.args.includes("${JDT_LS_JAR}")) {
+    if (!jdtLsJar && rawArgs.includes("${JDT_LS_JAR}")) {
       console.warn("[smart-edit] JDT_LS_JAR environment variable is not set for Java LSP");
       return null;
     }
-    return config.args.map((arg) => arg === "${JDT_LS_JAR}" ? jdtLsJar ?? arg : arg);
+    return rawArgs.map((arg) => arg === "${JDT_LS_JAR}" ? jdtLsJar ?? arg : arg);
+  }
+
+  private async probeConfig(config: ServerConfig, commandPath: string): Promise<ExecutableProbeResult> {
+    const rawProbeArgs = config.probeArgs;
+    if (!rawProbeArgs || rawProbeArgs.length === 0) return { ok: true };
+    const probeArgs = this.resolveArgList(config, rawProbeArgs);
+    if (!probeArgs) return { ok: false, reason: "probe arguments could not be resolved" };
+
+    const key = `${commandPath}\0${probeArgs.join("\0")}`;
+    const now = Date.now();
+    const cached = this.probeCache.get(key);
+    if (cached && cached.expiresAt > now) return cached.promise;
+
+    const promise = Promise.resolve()
+      .then(() => this.probeExecutable(commandPath, probeArgs))
+      .catch((err) => ({
+        ok: false,
+        reason: err instanceof Error ? err.message : String(err),
+      }));
+    this.probeCache.set(key, {
+      promise,
+      expiresAt: now + this.startupFailureCooldownMs,
+    });
+    return promise;
+  }
+
+  private async defaultProbe(commandPath: string, args: string[]): Promise<ExecutableProbeResult> {
+    const result = await safeSpawnAsync(commandPath, args, { timeout: this.probeTimeoutMs });
+    if (result.status === 0) return { ok: true };
+    const output = `${result.stderr}\n${result.stdout}`
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(" ");
+    const reason = output
+      ? `probe failed (exit status ${result.status}): ${output}`
+      : `probe failed (exit status ${result.status})`;
+    return { ok: false, reason };
   }
 
   private isConnectionRunning(connection: ManagedLSPConnection): boolean {

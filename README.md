@@ -425,6 +425,7 @@ npx tsx --test test/<file>  # e.g., test/symbolic-edits.test.ts
 
 | Env Variable | Values | Default | Effect |
 |---|---|---|---|
+| `PI_HASHLINE_ANCHORS` | `1`/`true`/`yes`/`on` | off in text mode | Show read hashline anchors independently of the edit schema (always on in hashline edit mode); enables prompt guidance and transfer anchors |
 | `PI_EDIT_MODE` | `text` / `hashline` | `text` | Operator edit dialect (resolved in protocol; legacy flags honoured when unset) |
 | `SMART_EDIT_USE_HASHLINE_EDITING` | `1`/`true`/`yes`/`on` | off | Legacy: enable hashline edit mode (ignored when `PI_EDIT_MODE` is set) |
 | `SMART_EDIT_HASHLINE_EXPERIMENTAL` | same | off | Legacy alias for hashline toggle (ignored when `PI_EDIT_MODE` is set) |

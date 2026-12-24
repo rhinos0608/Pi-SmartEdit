@@ -5,7 +5,7 @@
  * existing-destination insertion, plus the create-new race guard and
  * transfer terminal identity (`details.tool === "transfer"`).
  */
-import { test, before } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, realpathSync, mkdirSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,22 +22,13 @@ import {
 import { createTransferTool } from "../src/transfer/tool.js";
 import type { PatchToolDeps } from "../src/patch.js";
 import { createPriorAuthorityStore } from "../src/context/evidence-authority.js";
-import { computeLineHashSync, initHashline } from "../src/hashline/hashline.js";
+import { computeLineHashSync, computeLineHash } from "../src/hashline/hashline.js";
 import { freshChecks } from "../src/patch/result-builders.js";
 import { runPatchTransaction } from "../src/mutation/transaction-runner.js";
 import { getEditModeSpec } from "../src/edit-modes/index.js";
 
-let hashlineInitialized = false;
-async function ensureHashline(): Promise<void> {
-    if (!hashlineInitialized) {
-        await initHashline();
-        hashlineInitialized = true;
-    }
-}
-before(async () => { await ensureHashline(); });
-
-function anchorFor(lineNum: number, text: string): string {
-    return `${lineNum}${computeLineHashSync(lineNum, text)}`;
+async function anchorFor(lineNum: number, text: string): Promise<string> {
+    return `${lineNum}${await computeLineHash(lineNum, text)}`;
 }
 
 function sha256(s: string): string {
@@ -101,20 +92,21 @@ function depsWithPriorAuthority(workdir: string, sessionFilePath: string, files:
     };
 }
 
-test("transfer kernel: cross-file copy preserves the source and inserts at the anchor", async () => {
+test("transfer kernel: cold cross-file copy with externally supplied anchors", async () => {
+    // The reader may live in a different module/process; no local hash call
+    // may warm the WASM instance before transfer executes.
+    assert.throws(() => computeLineHashSync(2, "two"), /not initialized/);
     const workdir = realpathSync(mkdtempSync(join(tmpdir(), "xfer-kernel-")));
     const srcContent = "one\ntwo\nthree\n";
     const dstContent = "uno\ndos\n";
     writeFileSync(join(workdir, "a.ts"), srcContent, "utf8");
     writeFileSync(join(workdir, "b.ts"), dstContent, "utf8");
-    const srcLines = srcContent.split("\n");
-    const dstLines = dstContent.split("\n");
     const tool = createTransferTool(depsWithPriorAuthority(workdir, "/sessions/xfer-kernel.jsonl", ["a.ts", "b.ts"]));
     const res = await tool.execute("tk1", {
         transfers: [{
             op: "copy", from: "a.ts",
-            range: { pos: anchorFor(2, srcLines[1]!), end: anchorFor(2, srcLines[1]!) },
-            to: "b.ts", after: anchorFor(2, dstLines[1]!),
+            range: { pos: "2gy", end: "2gy" },
+            to: "b.ts", after: "2pk",
         }],
     }, undefined, undefined, makeCtx(workdir));
     const d = res.details as unknown as { status: { kind: string }; tool: string };
@@ -136,8 +128,8 @@ test("transfer kernel: cross-file move removes the source span", async () => {
     const res = await tool.execute("tk2", {
         transfers: [{
             op: "move", from: "a.ts",
-            range: { pos: anchorFor(2, srcLines[1]!), end: anchorFor(2, srcLines[1]!) },
-            to: "b.ts", after: anchorFor(2, dstLines[1]!),
+            range: { pos: await anchorFor(2, srcLines[1]!), end: await anchorFor(2, srcLines[1]!) },
+            to: "b.ts", after: await anchorFor(2, dstLines[1]!),
         }],
     }, undefined, undefined, makeCtx(workdir));
     const d = res.details as unknown as { status: { kind: string }; tool: string };
@@ -156,7 +148,7 @@ test("transfer kernel: copy into a new file needs no prior destination authority
     const res = await tool.execute("tk3", {
         transfers: [{
             op: "copy", from: "a.ts",
-            range: { pos: anchorFor(2, srcLines[1]!), end: anchorFor(2, srcLines[1]!) },
+            range: { pos: await anchorFor(2, srcLines[1]!), end: await anchorFor(2, srcLines[1]!) },
             to: "new.ts",
         }],
     }, undefined, undefined, makeCtx(workdir));
@@ -178,7 +170,7 @@ test("transfer kernel: existing destination prepends after `start`", async () =>
     const res = await tool.execute("tk4", {
         transfers: [{
             op: "copy", from: "a.ts",
-            range: { pos: anchorFor(1, srcLines[0]!), end: anchorFor(1, srcLines[0]!) },
+            range: { pos: await anchorFor(1, srcLines[0]!), end: await anchorFor(1, srcLines[0]!) },
             to: "b.ts", after: "start",
         }],
     }, undefined, undefined, makeCtx(workdir));

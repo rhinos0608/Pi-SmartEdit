@@ -9,6 +9,7 @@
  *   SMART_EDIT_APPROVAL_LEVEL        — never_prompt | prompt_on_dangerous | prompt_always
  *   SMART_EDIT_EDIT_AUTOGEN          — allow editing auto-generated files (1|true|yes|on)
  *   PI_EDIT_MODE                       — text | hashline (operator edit dialect; resolved in protocol)
+ *   PI_HASHLINE_ANCHORS                — enable read anchors independently of the edit dialect
  *   SMART_EDIT_USE_HASHLINE_EDITING  — legacy opt-in to hashline-based editing (1|true|yes|on)
  *   SMART_EDIT_HASHLINE_EXPERIMENTAL — legacy alias for USE_HASHLINE_EDITING
  *   SMART_EDIT_FUZZY_MATCHING        — enable similarity rescue (default: true)
@@ -43,6 +44,9 @@ export interface SmartEditConfig {
 
   /** Derived: editMode === "hashline". Kept for existing internal readers. */
   useHashlineEditing: boolean;
+
+  /** Display/retain hashline anchors even when edit uses oldText/newText. */
+  hashlineAnchors: boolean;
 
   /** Enable similarity-based fuzzy matching. */
   allowFuzzyMatching: boolean;
@@ -113,6 +117,7 @@ export function loadConfig(
 
   // ── useHashlineEditing (derived for existing internal readers) ─
   const useHashlineEditing = editMode === "hashline";
+  const hashlineAnchors = useHashlineEditing || parseBooleanEnv(env["PI_HASHLINE_ANCHORS"]);
 
   // ── allowFuzzyMatching ──────────────────────────────────
   const fuzzyRaw = env["SMART_EDIT_FUZZY_MATCHING"];
@@ -152,6 +157,7 @@ export function loadConfig(
     editMode,
     editModeWarning,
     useHashlineEditing,
+    hashlineAnchors,
     allowFuzzyMatching,
     verificationCommands,
     repairEnabled,

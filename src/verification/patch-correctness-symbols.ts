@@ -6,7 +6,15 @@
  */
 import { KNOWN_GLOBALS_TS } from "./patch-correctness-config.js";
 import type { LangConfig } from "./patch-correctness-config.js";
+import { stripComments } from "./patch-correctness-lexical.js";
 import type { PatchCheck } from "./patch-correctness-lexical.js";
+import { scanContent, type ScanResult } from "./patch-correctness-scanner.js";
+import {
+  collectBoundNames,
+  collectReferencedIdentifiers,
+  type TsNode,
+  type TopLevelDeclInfo,
+} from "./patch-correctness-ast.js";
 
 /** Names whose declaration count grew between old and new content. */
 function findIncreasedDeclarationNames(
@@ -48,30 +56,93 @@ function findPreExistingDuplicates(
 }
 
 /**
- * 2. Duplicate declarations: check if the edit introduces a symbol name
- *    that already exists in the file.
+ * Names whose declaration count grew between old and new content — counted
+ * at top level only (declarations starting at column 0).
+ *
+ * File-wide counting flagged legitimate scope shadowing (the same `const`
+ * name declared inside two different functions) as a duplicate. Top-level
+ * redeclaration is the genuinely suspicious pattern; scoped redeclarations
+ * are legal and are caught by real type checkers when actually conflicting.
+ *
+ * NOTE: regex fallback path only. `interface` is excluded: declaration
+ * merging is legal TypeScript and the regex path cannot tell merges from
+ * true redeclarations. When the AST path is available
+ * (patch-correctness-ast.ts), conflict scoring there is authoritative and
+ * distinguishes overloads, merges, and genuine redeclarations.
+ */
+const TOP_LEVEL_DECLARATION_RE =
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(function|def|func|class|struct|enum|type|const|let|var|val)\s+(\w+)/gm;
+
+export function countTopLevelDeclarations(content: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  let match: RegExpExecArray | null;
+  const re = new RegExp(TOP_LEVEL_DECLARATION_RE.source, TOP_LEVEL_DECLARATION_RE.flags);
+  while ((match = re.exec(content)) !== null) {
+    const name = match[2];
+    if (name && /^\w+$/.test(name)) {
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
+/**
+ * 2. Duplicate declarations: check if the edit introduces a top-level symbol
+ *    name that conflicts with an existing top-level declaration.
+ *
+ * When AST declaration maps are supplied (TS-like languages, within the AST
+ * size cap), conflict scoring is used: `const`/`let`/`class`/`enum`/`type`
+ * redeclarations and duplicate function implementations are flagged, while
+ * legal overloads (signature + implementation), interface merging, `var`
+ * redeclaration, and scoped shadowing are not. Duplicates introduced when
+ * *both* declarations are new are also flagged (old count 0 → new ≥ 2).
+ *
+ * Without AST maps, the regex fallback counts top-level declaration names
+ * and flags any increase over the pre-edit count.
  */
 export function checkDuplicateDeclarations(
   oldContent: string,
   newContent: string,
   config: LangConfig,
   changedSymbols?: string[],
+  astOld?: Map<string, TopLevelDeclInfo>,
+  astNew?: Map<string, TopLevelDeclInfo>,
 ): PatchCheck {
-  const oldDecls = countDeclarations(oldContent, config);
-  const newDecls = countDeclarations(newContent, config);
+  if (astOld && astNew) {
+    // AST path: flag names whose conflict score grew AND reached ≥2 — a
+    // single new declaration of a fresh name is not a duplicate; two
+    // conflicting declarations (whether both new, or new against an existing
+    // one) are.
+    const grown: string[] = [];
+    for (const [name, info] of astNew) {
+      const oldScore = astOld.get(name)?.score ?? 0;
+      if (info.score > oldScore && info.score >= 2) grown.push(name);
+    }
+    if (grown.length === 0) {
+      return { passed: true, details: "No duplicate declarations detected" };
+    }
+    const candidates = constrainToChangedSymbols(grown, changedSymbols);
+    if (candidates.length > 0) {
+      return {
+        passed: false,
+        details: `New declarations may duplicate existing ones: ${candidates.join(", ")}`,
+      };
+    }
+    return { passed: true, details: "No duplicate declarations detected" };
+  }
 
-  // Names whose declaration count increased (potential duplicates)
+  // Regex fallback: top-level name counts.
+  const oldDecls = countTopLevelDeclarations(oldContent);
+  const newDecls = countTopLevelDeclarations(newContent);
+
   const addedDecls = findIncreasedDeclarationNames(oldDecls, newDecls);
 
   if (addedDecls.size === 0) {
     return { passed: true, details: "No new declarations introduced" };
   }
 
-  // Constrain to changedSymbols when available
   const candidates = constrainToChangedSymbols(addedDecls, changedSymbols);
 
-  // For each name whose declaration count increased, check if it
-  // already existed in old content (potential duplicate).
   const duplicates = findPreExistingDuplicates(oldDecls, newDecls, candidates);
 
   if (duplicates.length > 0) {
@@ -111,27 +182,63 @@ function findStillReferenced(names: string[], content: string): string[] {
 /**
  * 3. Orphaned references: check if the edit removes a symbol declaration
  *    but the symbol is still referenced elsewhere in the file.
+ *
+ * AST path: references are identifier *uses* in the parse tree — property
+ * accesses (`obj.value`, where `value` is a `property_identifier`) are
+ * naturally excluded, so a property name matching a removed declaration is
+ * not an orphan. The identifier walk is lazy: names are first filtered by a
+ * substring presence check in the new content.
+ *
+ * Regex fallback: word-boundary references, excluding member-access and
+ * declaration contexts.
  */
 export function checkOrphanedReferences(
   oldContent: string,
   newContent: string,
   config: LangConfig,
   changedSymbols?: string[],
+  astOld?: Map<string, TopLevelDeclInfo>,
+  astNew?: Map<string, TopLevelDeclInfo>,
+  astRootNew?: TsNode,
 ): PatchCheck {
+  if (astOld && astNew && astRootNew) {
+    const removed: string[] = [];
+    for (const [name, info] of astOld) {
+      const newCount = astNew.get(name)?.count ?? 0;
+      if (newCount < info.count) removed.push(name);
+    }
+    if (removed.length === 0) {
+      return { passed: true, details: "No orphaned references detected" };
+    }
+    // Cheap pre-filter: a name that does not appear in the new content at all
+    // cannot be referenced (avoids the full identifier walk in the common case).
+    const candidates = removed.filter((name) => newContent.includes(name));
+    if (candidates.length === 0) {
+      return { passed: true, details: "No orphaned references detected" };
+    }
+    const refs = collectReferencedIdentifiers(astRootNew);
+    const orphans = candidates.filter((name) => refs.has(name));
+    const filteredOrphans = constrainToChangedSymbols(orphans, changedSymbols);
+    if (filteredOrphans.length > 0) {
+      return {
+        passed: false,
+        details: `Removed symbol(s) still referenced: ${filteredOrphans.join(", ")}`,
+      };
+    }
+    return { passed: true, details: "No orphaned references detected" };
+  }
+
   const oldDecls = countDeclarations(oldContent, config);
   const newDecls = countDeclarations(newContent, config);
 
-  // Symbols removed by the edit
   const removedDecls = findRemovedDeclarationNames(oldDecls, newDecls);
 
   if (removedDecls.length === 0) {
     return { passed: true, details: "No declarations removed" };
   }
 
-  // For each removed symbol, check if it's still referenced in new content
   const orphans = findStillReferenced(removedDecls, newContent);
 
-  // Constrain to changedSymbols when available
   const filteredOrphans = constrainToChangedSymbols(orphans, changedSymbols);
 
   if (filteredOrphans.length > 0) {
@@ -284,12 +391,21 @@ function findMissingImports(ctx: MissingImportContext): string[] {
 /**
  * 4. Import consistency: if the edit adds new API calls, check whether
  *    corresponding imports exist.
+ *
+ * Call extraction runs on the scanner's code-only view (comments, strings,
+ * templates, and regex literals blanked) so code-looking text inside a
+ * string is not mistaken for a call. When an AST root is available, names
+ * bound as parameters or destructured bindings count as declared, so
+ * callback invocations (`cb()`) and destructured calls (`const { f } = data;
+ * f()`) are not false missing-import warnings.
  */
 export function checkImportConsistency(
   oldContent: string,
   newContent: string,
   languageId: string,
   config: LangConfig,
+  scans?: { oldScan: ScanResult; newScan: ScanResult },
+  astRootNew?: TsNode,
 ): PatchCheck {
   // Only meaningful for languages with explicit import systems
   const lang = languageId.toLowerCase();
@@ -297,11 +413,13 @@ export function checkImportConsistency(
     return { passed: true, details: "Import consistency not applicable for this language" };
   }
 
-  const imports = extractImports(newContent, lang);
-  const oldCalls = extractFunctionCalls(oldContent, lang);
-  const newCalls = extractFunctionCalls(newContent, lang);
+  const oldScan = scans?.oldScan ?? scanContent(oldContent, config);
+  const newScan = scans?.newScan ?? scanContent(newContent, config);
 
-  // Find new call-like identifiers added by the edit
+  const imports = extractImports(stripComments(newContent, config), lang);
+  const oldCalls = extractFunctionCalls(oldScan.code, lang);
+  const newCalls = extractFunctionCalls(newScan.code, lang);
+
   const addedCalls = findAddedCalls(oldCalls, newCalls);
 
   if (addedCalls.size === 0) {
@@ -311,6 +429,14 @@ export function checkImportConsistency(
   const knownGlobals = resolveKnownGlobals(lang);
   const declared = countDeclarations(newContent, config);
   stripTypeOnlyDeclarations(declared, newContent, lang);
+
+  // AST: treat parameter/destructuring-bound names as declared (lazy walk —
+  // only when there are candidate calls to verify).
+  if (astRootNew) {
+    for (const name of collectBoundNames(astRootNew)) {
+      if (!declared.has(name)) declared.set(name, 1);
+    }
+  }
 
   const missing = findMissingImports({
     content: newContent,
@@ -360,14 +486,17 @@ export function countDeclarations(content: string, config: LangConfig): Map<stri
 
 /**
  * Check whether a symbol name appears in a non-declaration context
- * (simple heuristic: not preceded by function/class/const/let/var/type).
+ * (simple heuristic: not preceded by function/class/const/let/var/type and
+ * not a member access `obj.name` / `obj?.name` — a property reference is not
+ * a use of a top-level binding with that name).
  */
 export function symbolIsReferenced(content: string, name: string): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // Match: identifier-name followed by ( or . or , or ; or = or whitespace
-  // but NOT preceded by function/class/const/let/var/type/interface
+  // but NOT preceded by declaration keywords and NOT preceded by `.` / `?.`
+  // (member/property access).
   const re = new RegExp(
-    `(?<!\\bfunction\\s)(?<!\\bconst\\s)(?<!\\blet\\s)(?<!\\bvar\\s)(?<!\\bclass\\s)(?<!\\binterface\\s)(?<!\\btype\\s)(?<!\\benum\\s)(?<!\\bdef\\s)(?<!\\bfn\\s)\\b${escaped}\\b(?=\\s*[\\(\\[\\.,;:=)}\\]])`,
+    `(?<!\\bfunction\\s)(?<!\\bconst\\s)(?<!\\blet\\s)(?<!\\bvar\\s)(?<!\\bclass\\s)(?<!\\binterface\\s)(?<!\\btype\\s)(?<!\\benum\\s)(?<!\\bdef\\s)(?<!\\bfn\\s)(?<!\\.)(?<!\\w)(?<!\\$)\\b${escaped}\\b(?=\\s*[\\(\\[\\.,;:=)}\\]])`,
     "g",
   );
   return re.test(content);
@@ -512,6 +641,10 @@ const NON_CALL_KEYWORDS = /^(if|while|for|switch|catch|return|yield|typeof|insta
 /**
  * Extract function-call-like identifiers from content.
  * Returns a set of names that appear to be called as functions/constructors.
+ *
+ * Member-expression calls (`obj.method()`, `chain?.method()`) are excluded:
+ * the method name is not an importable binding — flagging it produced
+ * false "missing import" warnings for built-in methods like `toLowerCase`.
  */
 export function extractFunctionCalls(content: string, _languageId: string): Set<string> {
   const calls = new Set<string>();
@@ -523,6 +656,11 @@ export function extractFunctionCalls(content: string, _languageId: string): Set<
     const name = match[1];
     // Skip language keywords that can be followed by (
     if (NON_CALL_KEYWORDS.test(name)) {
+      continue;
+    }
+    // Skip member expressions: identifier preceded by `.` or `?.`
+    const before = content.slice(Math.max(0, match.index - 2), match.index);
+    if (before.endsWith(".") || before.endsWith("?.")) {
       continue;
     }
     calls.add(name);

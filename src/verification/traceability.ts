@@ -80,7 +80,11 @@ export async function analyzeTraceability(
     return { coveragePercent: 100, targets: [] };
   }
 
-  // Separate applicable targets from non-applicable ones
+  // Separate applicable targets from non-applicable ones.
+  // Anonymous range targets (`<range a:b>`, `<anonymous ...>`) carry no
+  // symbol name, so name-based test search can never match them — reporting
+  // them as "missing" was structurally guaranteed noise. They are recorded
+  // as not-applicable instead.
   const applicable: ChangedTarget[] = [];
   for (const target of changedTargets) {
     if (target.editKind === "test" || target.editKind === "docs" || target.editKind === "format") {
@@ -91,6 +95,15 @@ export async function analyzeTraceability(
         referencesChecked: 0,
         status: "not-applicable",
         note: `Change is a ${target.editKind} update; traceability not required.`,
+      });
+    } else if (/^<.+>$/.test(target.name)) {
+      targets.push({
+        target,
+        linkedTests: [],
+        editedTests: [],
+        referencesChecked: 0,
+        status: "not-applicable",
+        note: "Anonymous range change; name-based traceability not applicable.",
       });
     } else {
       applicable.push(target);

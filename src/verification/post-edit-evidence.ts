@@ -157,10 +157,16 @@ export async function runPostEditEvidencePipeline(
             });
           }
 
-          const first = signalTargets[0];
-          notes.push(
-            `⚠ Concurrency: edited ${first.kind} \`${first.name}\` with concurrency-sensitive code; no configured verification tool found.`,
-          );
+          // Only surface the advisory for targets with a real symbol name —
+          // anonymous range targets produce unactionable "edited unknown
+          // `<range ...>`" notes on every edit (observed noise in sessions).
+          // The structured evidence above still records the signal.
+          const named = signalTargets.find((t) => !/^<.+>$/.test(t.name));
+          if (named) {
+            notes.push(
+              `⚠ Concurrency: edited ${named.kind} \`${named.name}\` with concurrency-sensitive code; no configured verification tool found.`,
+            );
+          }
         }
       }
     } catch (err) {
@@ -221,6 +227,9 @@ export async function runPostEditEvidencePipeline(
       });
 
       if (historyResults.length > 0) {
+        // Only risky-commit history is actionable. Plain "was changed in
+        // commit X" notes were informational on every edit (observed noise);
+        // the structured history evidence below still records them.
         for (const h of historyResults) {
           const riskyCommits = h.commits.filter(
             (c) => c.reason === "risky",
@@ -229,13 +238,7 @@ export async function runPostEditEvidencePipeline(
             const latest = riskyCommits[0];
             const shortHash = latest.hash.slice(0, 8);
             notes.push(
-              `ℹ History: \`${h.target.name}\` last changed in commit ${shortHash} "${latest.subject}". Verify this change doesn't reintroduce a known issue.`,
-            );
-          } else if (h.commits.length > 0) {
-            const latest = h.commits[0];
-            const shortHash = latest.hash.slice(0, 8);
-            notes.push(
-              `ℹ History: \`${h.target.name}\` was changed in commit ${shortHash} "${latest.subject}".`,
+              `⚠ History: \`${h.target.name}\` last changed in commit ${shortHash} "${latest.subject}". Verify this change doesn't reintroduce a known issue.`,
             );
           }
         }

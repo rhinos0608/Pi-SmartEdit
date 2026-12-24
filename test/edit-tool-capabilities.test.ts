@@ -22,6 +22,7 @@ import {
 } from "@rhinos0608/pi-workspace-protocol";
 
 import { createPatchTool, type PatchToolDeps } from "../src/patch.js";
+import { runRepairLoop } from "../src/verification/repair-loop.js";
 import { getInternalPlannerEditModeSpec } from "../src/edit-modes/index.js";
 import { createPriorAuthorityStore } from "../src/context/evidence-authority.js";
 import { initHashline, formatLineHash } from "../src/hashline/hashline.js";
@@ -155,6 +156,7 @@ function lineRangeResource(canonicalFile: string, range: { startLine: number; en
 async function runTool(opts: {
   workdir: string;
   fileContent: string;
+  fileName?: string;
   edits?: unknown[];
   raw?: string;
   additionalFiles?: Record<string, string>;
@@ -165,7 +167,8 @@ async function runTool(opts: {
   runFinalSuccessLanes?: PatchToolDeps["runFinalSuccessLanes"];
   prior?: (canonicalFile: string) => InspectedResource[];
 }) {
-  const file = join(opts.workdir, "a.ts");
+  const fileName = opts.fileName ?? "a.ts";
+  const file = join(opts.workdir, fileName);
   writeFileSync(file, opts.fileContent, "utf8");
   for (const [relativePath, content] of Object.entries(opts.additionalFiles ?? {})) {
     const target = join(opts.workdir, relativePath);
@@ -201,8 +204,8 @@ async function runTool(opts: {
   const res = await createPatchTool(deps).execute(
     "tc",
     opts.raw === undefined
-      ? { path: "a.ts", edits: opts.edits ?? [] }
-      : { path: "a.ts", raw: opts.raw }, 
+      ? { path: fileName, edits: opts.edits ?? [] }
+      : { path: fileName, raw: opts.raw },
     undefined,
     undefined,
     { cwd: opts.workdir },
@@ -1029,4 +1032,20 @@ test("public: conflicting topology operations on the same path are rejected befo
   assert.equal(readFileSync(join(workdir, "old.ts"), "utf8"), "old-content\n");
   assert.equal(existsSync(join(workdir, "new.ts")), false);
   assert.equal(existsSync(join(workdir, "moved.ts")), false);
+});
+
+test("public: real staged repair must not corrupt valid Python JSON-literal edit", async () => {
+  const workdir = realpathSync(mkdtempSync(join(tmpdir(), "cap-repair-python-literals-")));
+  const before = `def sample():\n    broken = "{corrupt"\n    torn = b'{"type":"batch"'\n    return broken and torn\n`;
+  const expected = before.replace("return broken and torn", "return bool(broken and torn)");
+  const { res, canonicalFile } = await runTool({
+    workdir,
+    fileContent: before,
+    fileName: "a.py",
+    edits: [{ oldText: "return broken and torn", newText: "return bool(broken and torn)" }],
+    runRepair: ({ path, content, cwd }) => runRepairLoop(path, content, { maxRetries: 1 }, cwd),
+  });
+  assert.equal(res.details.status.kind, "applied");
+  assert.equal(readFileSync(canonicalFile, "utf8"), expected);
+  assert.doesNotMatch(JSON.stringify(res), /accepted staged repair/);
 });

@@ -17,6 +17,7 @@ import type { PriorAuthorityStore } from "../context/evidence-authority.js";
 import { executeMutationKernel, type MutationPreparation } from "../mutation/kernel.js";
 import type { MutationResourceIntent } from "../mutation/resource-intent.js";
 import { materializeTransfers } from "./staging.js";
+import { initHashline } from "../hashline/hashline.js";
 import type {
     MutationDisplayDiff,
     MutationGroup,
@@ -39,9 +40,7 @@ import type { RepairLoopResult } from "../verification/repair-loop.js";
 import { TRANSFER_PARAMETERS, validateTransferRequest, type TransferRequest } from "./contract.js";
 
 export const TRANSFER_TOOL_DESCRIPTION =
-    "Use transfer when moving, copying, or reusing text/code that already exists in an observed source, " +
-    "especially during refactors or when implementing from a reference. It preserves the source content " +
-    "directly instead of regenerating it. Prefer transfer over reproducing observed blocks through `newText`.";
+    "Copy/move observed source text verbatim for refactors or reuse; prefer transfer over regenerating existing blocks via newText.";
 
 export const TRANSFER_TOOL_PARAMETERS = {
     type: "object",
@@ -51,7 +50,7 @@ export const TRANSFER_TOOL_PARAMETERS = {
             type: "array",
             minItems: 1,
             maxItems: 100,
-            description: "One or more copy/move transfers (max 100; max 50 distinct files). All transfers resolve against the same pre-transaction state and commit atomically.",
+            description: "Atomic copy/move from one pre-edit snapshot. Max 100 transfers across 50 files.",
             items: TRANSFER_PARAMETERS,
         },
     },
@@ -174,6 +173,10 @@ async function prepareTransferExecution(args: {
     });
     if (!transfers.ok) return { ok: false as const, result: transfers.result };
     const resolvedTransfers = transfers.resolvedTransfers;
+    // Transfer anchors may originate in SmartRead or a previous process.
+    // Initialize our local hasher before the synchronous transaction staging
+    // resolves any source or destination anchor; never rely on a prior edit/read.
+    await initHashline();
     const fileWord = groups.length === 1 ? "file" : "files";
     const transferWord = resolvedTransfers.length === 1 ? "transfer" : "transfers";
     stream(`transfer — ${resolvedTransfers.length} ${transferWord} across ${groups.length} ${fileWord}`);

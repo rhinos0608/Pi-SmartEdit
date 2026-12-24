@@ -22,6 +22,7 @@ import {
   runAutoValidation,
   formatValidationFeedback,
   checkStructural,
+  getDelimiterBalance,
   type ValidationResult,
 } from "./auto-validate";
 import { detectIndentation, normalizeIndentation } from "../core/edit-diff";
@@ -111,6 +112,12 @@ export async function runRepairLoop(
 
     passed = finalValidation.passed;
     repairedContent = null;
+    if (finalValidation.diagnosticStatus === "unconfirmed" && finalValidation.structural.passed
+      && !finalValidation.diagnostics.some(d => d.severity === 1)) {
+      attempts.push({ attempt, timestamp: new Date().toISOString(), diagnostics: finalValidation.diagnostics,
+        structuralErrors: finalValidation.structural.errors, feedbackMessage: formatValidationFeedback(finalValidation), passed: false });
+      break;
+    }
 
     // ── On failure, attempt auto-repair ──
     if (!passed) {
@@ -232,25 +239,30 @@ export async function autoRepair(
     };
   }
 
+  // No trustworthy compiler verdict means we cannot safely auto-mutate.
+  if (initialValidation.diagnosticStatus === "unconfirmed") {
+    return { content: newContent, repaired: false,
+      repairNote: "Candidate validation unavailable; no automatic repair applied",
+      validation: initialValidation };
+  }
+
   // Attempt auto-repair strategies
   let repairedContent = newContent;
   const appliedStrategies: string[] = [];
 
-  // Strategy 1: Fix unbalanced braces (skip if file has template literals — backticks in strings cause false counts)
-  const hasTemplateLiterals = repairedContent.includes("`");
-  if (!hasTemplateLiterals) {
-    const bracesFixed = fixUnbalancedBraces(repairedContent);
-    if (bracesFixed !== repairedContent) {
-      repairedContent = bracesFixed;
-      appliedStrategies.push("fix-unbalanced-braces");
-    }
+  // Strategy 1: Fix unbalanced braces (token-aware: strings/comments ignored;
+  // unsupported file types are left untouched)
+  const bracesFixed = fixUnbalancedBraces(repairedContent, filePath);
+  if (bracesFixed !== repairedContent) {
+    repairedContent = bracesFixed;
+    appliedStrategies.push("fix-unbalanced-braces");
+  }
 
-    // Strategy 2: Fix unbalanced brackets (same template-literal guard)
-    const bracketsFixed = fixUnbalancedBrackets(repairedContent);
-    if (bracketsFixed !== repairedContent) {
-      repairedContent = bracketsFixed;
-      appliedStrategies.push("fix-unbalanced-brackets");
-    }
+  // Strategy 2: Fix unbalanced brackets
+  const bracketsFixed = fixUnbalancedBrackets(repairedContent, filePath);
+  if (bracketsFixed !== repairedContent) {
+    repairedContent = bracketsFixed;
+    appliedStrategies.push("fix-unbalanced-brackets");
   }
 
   // Strategy 3: Normalize indentation to match file style
@@ -277,20 +289,22 @@ export async function autoRepair(
     appliedStrategies.push("remove-duplicate-blank-lines");
   }
 
-  // Re-validate the repaired content
+  // Re-validate the repaired content. A candidate is only accepted when the
+  // actual in-memory content passes validation (compiler verdict included).
   const postRepairValidation = await runAutoValidation(filePath, repairedContent, {
     cwd,
     maxRetries: 1, // No retries for post-repair validation
     enabled: true,
   });
 
-  const repaired = appliedStrategies.length > 0;
-  const repairNote = repaired
-    ? `Applied strategies: ${appliedStrategies.join(", ")}. Result: ${postRepairValidation.passed ? "PASSED" : "STILL FAILING"}`
+  const accepted = postRepairValidation.passed && postRepairValidation.diagnosticStatus === "confirmed";
+  const repaired = appliedStrategies.length > 0 && accepted;
+  const repairNote = appliedStrategies.length > 0
+    ? `Applied strategies: ${appliedStrategies.join(", ")}. Result: ${accepted ? "PASSED" : "STILL FAILING"}`
     : "No repair strategies could be applied";
 
   return {
-    content: postRepairValidation.passed ? repairedContent : newContent,
+    content: accepted ? repairedContent : newContent,
     repaired,
     repairNote,
     validation: postRepairValidation,
@@ -300,80 +314,76 @@ export async function autoRepair(
 // ─── Auto-Repair Strategy Implementations ─────────────────────────
 
 /**
- * Fix unbalanced braces by adding or removing closing braces.
- * This is a heuristic — counts all { and } and balances the difference.
- * Works best for function/class bodies, not string literals.
+ * Fix unbalanced braces using token-aware code-context counts. Strings,
+ * comments, templates, and regex literals are ignored, and unsupported file
+ * types are left untouched. Callers still validate the candidate before the
+ * repair is accepted.
  */
-function fixUnbalancedBraces(content: string): string {
-  const openCount = (content.match(/\{/g) || []).length;
-  const closeCount = (content.match(/\}/g) || []).length;
-  const diff = openCount - closeCount;
-
+function fixUnbalancedBraces(content: string, filePath: string): string {
+  const balance = getDelimiterBalance(content, filePath);
+  if (!balance.supported) return content;
+  const diff = balance.braces.open - balance.braces.close;
   if (diff === 0) return content;
 
-  const lines = content.split("\n");
-
-  if (diff > 0) {
-    // More opens than closes — need to add closing braces
-    // Find the last non-empty line and append closing braces
-    let insertPos = lines.length;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].trim().length > 0) {
-        insertPos = i + 1;
-        break;
-      }
-    }
-    const bracesToAdd = "}".repeat(diff);
-    lines.splice(insertPos, 0, bracesToAdd);
-  } else if (diff < 0) {
-    // More closes than opens — remove excess closing braces from the end
-    const toRemove = Math.abs(diff);
-    for (let i = 0; i < toRemove; i++) {
-      const lastNonEmptyIdx = findLastNonEmptyLineIdx(lines);
-      if (lastNonEmptyIdx === -1) break;
-      const line = lines[lastNonEmptyIdx];
-      const trimmed = line.trimEnd();
-      if (trimmed.endsWith("}")) {
-        lines[lastNonEmptyIdx] = trimmed.slice(0, -1);
-        if (trimmed.length !== line.length) {
-          // Preserve trailing whitespace after removal
-          const trailing = line.slice(trimmed.length);
-          lines[lastNonEmptyIdx] = trimmed.slice(0, -1) + trailing;
-        }
-      }
-    }
+  if (diff < 0 && balance.code) {
+    return removeTrailingCodeDelimiters(content, balance.code, "}", Math.abs(diff));
   }
 
+  const lines = content.split("\n");
+  let insertPos = lines.length;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trim().length > 0) {
+      insertPos = i + 1;
+      break;
+    }
+  }
+  lines.splice(insertPos, 0, "}".repeat(diff));
   return lines.join("\n");
 }
 
 /**
- * Fix unbalanced brackets by adding or removing closing brackets.
+ * Fix unbalanced brackets using token-aware code-context counts.
  */
-function fixUnbalancedBrackets(content: string): string {
-  const openCount = (content.match(/\[/g) || []).length;
-  const closeCount = (content.match(/\]/g) || []).length;
-  const diff = openCount - closeCount;
-
+function fixUnbalancedBrackets(content: string, filePath: string): string {
+  const balance = getDelimiterBalance(content, filePath);
+  if (!balance.supported) return content;
+  const diff = balance.brackets.open - balance.brackets.close;
   if (diff === 0) return content;
 
-  const lines = content.split("\n");
-
-  if (diff > 0) {
-    // More opens than closes — append closing brackets
-    let insertPos = lines.length;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      if (lines[i].trim().length > 0) {
-        insertPos = i + 1;
-        break;
-      }
-    }
-    const bracketsToAdd = "]".repeat(diff);
-    lines.splice(insertPos, 0, bracketsToAdd);
+  if (diff < 0 && balance.code) {
+    return removeTrailingCodeDelimiters(content, balance.code, "]", Math.abs(diff));
   }
 
-  // diff < 0: more closes than opens — heuristic removal from end
+  const lines = content.split("\n");
+  let insertPos = lines.length;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trim().length > 0) {
+      insertPos = i + 1;
+      break;
+    }
+  }
+  lines.splice(insertPos, 0, "]".repeat(diff));
   return lines.join("\n");
+}
+
+/** Remove exact code-context delimiter characters from the end of content. */
+function removeTrailingCodeDelimiters(
+  content: string,
+  codeView: string,
+  delimiter: string,
+  count: number,
+): string {
+  const indices: number[] = [];
+  for (let i = codeView.length - 1; i >= 0 && indices.length < count; i--) {
+    if (codeView[i] === delimiter) indices.push(i);
+  }
+  if (indices.length < count) return content;
+  const remove = new Set(indices);
+  let out = "";
+  for (let i = 0; i < content.length; i++) {
+    if (!remove.has(i)) out += content[i];
+  }
+  return out;
 }
 
 /**
@@ -443,16 +453,6 @@ async function notifyHooks(
 /** Sleep utility */
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** Find the index of the last non-empty line in an array */
-function findLastNonEmptyLineIdx(lines: string[]): number {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].trim().length > 0) {
-      return i;
-    }
-  }
-  return -1;
 }
 
 /**

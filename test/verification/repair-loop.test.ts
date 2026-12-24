@@ -192,9 +192,12 @@ describe("runRepairLoop", () => {
       testDir,
     );
 
-    assert.strictEqual(result.passed, false);
     const attempt = result.attempts[0];
     assert.ok(attempt.structuralErrors.length > 0);
+    // The missing closing brace is a legitimate safe repair: after adding it,
+    // the in-memory candidate validates and is accepted.
+    assert.strictEqual(result.passed, true);
+    assert.ok(result.repairedContent?.includes("missing closing brace\n}\n"));
   });
 
   it("includes timestamp in each repair attempt", async () => {

@@ -60,7 +60,16 @@ export async function runSingleFileFinalLanes(file: FinalLaneFile, ctx: FinalLan
   if (compiler) {
     const result = await compiler(file.path, ctx.cwd);
     const compilerHasError = result.diagnostics.some((d) => d.severity === 1);
-    ctx.checks.push({ id: `compiler:${file.path}`, outcome: compilerHasError ? "fail" : "pass", detail: `${result.diagnostics.length} diagnostic(s), ${result.source}` });
+    // An `unconfirmed` verdict means the provider could not reliably check the
+    // target (e.g. parse errors elsewhere masked semantic checks and the scoped
+    // fallback was unavailable) — empty diagnostics must not become a false pass.
+    const unconfirmed = result.status === "unconfirmed";
+    const outcome = compilerHasError ? "fail" : unconfirmed ? "skipped" : "pass";
+    ctx.checks.push({
+      id: `compiler:${file.path}`,
+      outcome,
+      detail: `${result.diagnostics.length} diagnostic(s), ${result.source}${unconfirmed ? ", unconfirmed" : ""}`,
+    });
     ctx.diagnostics.push(...result.diagnostics.map((d) => `${d.source} ${file.path}:${d.range.start.line + 1}: ${d.message}`));
     for (const diagnostic of result.diagnostics) {
       if (!diagnostic.filePath) continue;

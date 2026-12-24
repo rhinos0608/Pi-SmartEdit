@@ -7,12 +7,12 @@ import {
   HASHLINE_BIGRAM_RE_SRC,
   HASHLINE_CONTENT_SEPARATOR,
 } from "../hashline/hashline";
-import { getSmartEditRuntimeConfig } from "../config/edit-mode";
+import { loadConfig } from "../config/schema.js";
 import { releaseDiagnosticsOwner } from "../mutation/mutation-ownership.js";
 import { isMutationTool } from "../mutation/types.js";
 import type { PriorAuthorityStore } from "../context/evidence-authority.js";
 
-const smartEditRuntimeConfig = getSmartEditRuntimeConfig();
+const smartEditRuntimeConfig = loadConfig();
 
 type HashlineSnapshotData = Awaited<ReturnType<typeof buildHashlineAnchors>>;
 
@@ -216,7 +216,7 @@ export async function recordCompleteSingleRead(
   );
 
   const hashline = displayed?.hashline ?? (
-    smartEditRuntimeConfig.useHashlineEditing && !isTruncated && renderedText === rawContent
+    smartEditRuntimeConfig.hashlineAnchors && !isTruncated && renderedText === rawContent
       ? await buildHashlineAnchors(rawLines)
       : undefined
   );
@@ -294,7 +294,7 @@ export async function handleMultiReadResult(
             const inputInfo = inputMap.get(file.path);
             const isPartial = inputInfo?.offset != null || inputInfo?.limit != null;
             const lines = content.split("\n");
-            const hashline = smartEditRuntimeConfig.useHashlineEditing
+            const hashline = smartEditRuntimeConfig.hashlineAnchors
               ? await buildHashlineAnchors(lines)
               : undefined;
             recordRead(file.path, toolCwd, content, isPartial, hashline);
@@ -335,7 +335,7 @@ export async function handleIntentReadResult(
           if (content) {
             const isPartial = file.inclusion !== "full";
             const lines = content.split("\n");
-            const hashline = smartEditRuntimeConfig.useHashlineEditing
+            const hashline = smartEditRuntimeConfig.hashlineAnchors
               ? await buildHashlineAnchors(lines)
               : undefined;
             recordRead(file.path, toolCwd, content, isPartial, hashline);

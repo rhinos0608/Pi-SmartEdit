@@ -25,7 +25,7 @@ export const TRANSFER_PARAMETERS = {
       type: "string",
       enum: ["copy", "move"],
       description:
-        "Relocate existing observed text by reference instead of reproducing it in newText: `copy` leaves the source intact, `move` deletes it after transfer. `to` is always required; `after` is required when `to` is an existing file (omit it when creating a new file; `start` prepends).",
+        "copy keeps source, move removes it. Require to. Require after for existing files only (start prepends).",
     },
     from: { type: "string", description: "Source file path for a transfer op." },
     range: {

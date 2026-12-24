@@ -47,7 +47,8 @@ export function createSessionState(): SessionState {
 
 /** session_start body, moved verbatim (mutates state). */
 export async function initSessionState(state: SessionState, pi: ExtensionAPI, ctx: unknown): Promise<void> {
-  const sessionCwd = process.cwd();
+  const contextCwd = (ctx as { cwd?: string } | undefined)?.cwd;
+  const sessionCwd = contextCwd ?? process.cwd();
   state.currentCwd = sessionCwd;
   // Create AST resolver (returns null if Tree-sitter unavailable)
   state.astResolver = createAstResolver();

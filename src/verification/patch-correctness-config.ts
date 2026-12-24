@@ -64,6 +64,10 @@ export interface LangConfig {
   blockCommentClose?: string;
   /** Line comment prefix */
   lineComment?: string;
+  /** Whether the language has regex literals (`/.../ ` token awareness) */
+  regexLiterals?: boolean;
+  /** Whether the language supports triple-quoted strings (Python) */
+  tripleQuotes?: boolean;
   /** Whether the language requires semicolons (relevant for syntaxSanity) */
   requiresSemicolons: boolean;
   /** Semicolons allowed but optional (JS/TS — don't flag missing) */
@@ -76,6 +80,7 @@ export function getLangConfig(languageId: string): LangConfig {
   const lang = languageId.toLowerCase();
   switch (lang) {
     case "typescript":
+    case "typescriptreact":
     case "tsx":
       return {
         declarationPatterns: [
@@ -91,11 +96,16 @@ export function getLangConfig(languageId: string): LangConfig {
           // method shorthand in class/object: foo(...) { ... }
           /^\s*(?!(?:if|for|while|switch|catch|else|do|try|finally|with)\b)(\w+)\s*\([^)]*\)\s*[{:]/.source,
         ],
+        lineComment: "//",
+        blockCommentOpen: "/*",
+        blockCommentClose: "*/",
+        regexLiterals: true,
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: [],
       };
     case "javascript":
+    case "javascriptreact":
     case "jsx":
       return {
         declarationPatterns: [
@@ -104,6 +114,10 @@ export function getLangConfig(languageId: string): LangConfig {
           /\b(?:const|let|var)\s+(\w+)\s*[:=]/.source,
           /^\s*(?!(?:if|for|while|switch|catch|else|do|try|finally|with)\b)(\w+)\s*\([^)]*\)\s*[{:]/.source,
         ],
+        lineComment: "//",
+        blockCommentOpen: "/*",
+        blockCommentClose: "*/",
+        regexLiterals: true,
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: [],
@@ -114,6 +128,8 @@ export function getLangConfig(languageId: string): LangConfig {
           /\bdef\s+(\w+)\b/.source,
           /\bclass\s+(\w+)\b/.source,
         ],
+        lineComment: "#",
+        tripleQuotes: true,
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: [],
@@ -127,6 +143,9 @@ export function getLangConfig(languageId: string): LangConfig {
           /\bstruct\s+(\w+)\s/.source,
           /\binterface\s+(\w+)\s/.source,
         ],
+        lineComment: "//",
+        blockCommentOpen: "/*",
+        blockCommentClose: "*/",
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: [],
@@ -144,6 +163,9 @@ export function getLangConfig(languageId: string): LangConfig {
           // blocks are implementations, not declarations. Counting them here
           // made `struct Widget` + `impl Widget` look like duplicates.
         ],
+        lineComment: "//",
+        blockCommentOpen: "/*",
+        blockCommentClose: "*/",
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: [],
@@ -155,6 +177,7 @@ export function getLangConfig(languageId: string): LangConfig {
           /\bclass\s+(\w+)\b/.source,
           /\bmodule\s+(\w+)\b/.source,
         ],
+        lineComment: "#",
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: RUBY_KEYWORD_PAIRS,
@@ -168,6 +191,22 @@ export function getLangConfig(languageId: string): LangConfig {
         requiresSemicolons: false,
         semicolonsOptional: true,
         keywordPairs: PASCAL_KEYWORD_PAIRS,
+      };
+    case "java":
+    case "c":
+    case "cpp":
+    case "csharp":
+      return {
+        declarationPatterns: [
+          /\b(?:class|interface|enum|struct)\s+(\w+)\b/.source,
+          /\b(?:function|void|int|char|double|float|long|short|bool|boolean|String)\s+(\w+)\s*\(/.source,
+        ],
+        lineComment: "//",
+        blockCommentOpen: "/*",
+        blockCommentClose: "*/",
+        requiresSemicolons: false,
+        semicolonsOptional: true,
+        keywordPairs: [],
       };
     default:
       // Fallback for unknown or non-code language IDs: keep C-family

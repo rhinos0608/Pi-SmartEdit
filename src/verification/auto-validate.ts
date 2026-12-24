@@ -22,6 +22,8 @@ import { computeStructuralDiff, hasStructuralAnomalies, type StructuralDiffResul
 import { runFormatEquivalenceCheck, type FormatEquivalenceResult } from "./format-equivalence.js";
 import { checkFakeLogic, type FakeLogicResult } from "./fake-logic.js";
 import { defaultStaticCheckConfig } from "./config.js";
+import { getLangConfig } from "./patch-correctness-config.js";
+import { scanContent } from "./patch-correctness-scanner.js";
 
 export {
   detectFormatter,
@@ -63,6 +65,8 @@ export interface ValidationResult {
   lintDiagnostics?: Diagnostic[];
   /** Source of lint diagnostics (e.g., "eslint", "none") */
   lintSource?: string;
+  /** Reliability of the compiler verdict for the candidate content */
+  diagnosticStatus?: "confirmed" | "unconfirmed";
 }
 
 export interface AutoValidateOptions {
@@ -152,6 +156,65 @@ const PLACEHOLDERS = [
   "lorem ipsum",
 ];
 
+const DELIMITER_CHECK_LANGUAGES = new Set([
+  "typescript",
+  "typescriptreact",
+  "tsx",
+  "javascript",
+  "javascriptreact",
+  "jsx",
+  "json",
+  "python",
+  "go",
+  "rust",
+  "ruby",
+  "java",
+  "c",
+  "cpp",
+  "csharp",
+]);
+
+export interface DelimiterBalance {
+  /** Whether the file type has a trustworthy lexical scanner here. */
+  supported: boolean;
+  braces: { open: number; close: number };
+  brackets: { open: number; close: number };
+  /** Code-only view with strings/comments blanked (same indices as content). */
+  code?: string;
+}
+
+/**
+ * Token-aware delimiter balance for source code. Strings, comments, templates,
+ * and regex literals are ignored. Unsupported/unknown file types are reported
+ * as unsupported so callers stay conservative instead of guessing.
+ */
+export function getDelimiterBalance(content: string, filePath: string): DelimiterBalance {
+  const languageId = detectLanguageFromExtension(filePath);
+  if (!languageId || !DELIMITER_CHECK_LANGUAGES.has(languageId)) {
+    return {
+      supported: false,
+      braces: { open: 0, close: 0 },
+      brackets: { open: 0, close: 0 },
+    };
+  }
+  const config = getLangConfig(languageId);
+  const scan = scanContent(content, config);
+  const brace = scan.delimiters.get("{");
+  const bracket = scan.delimiters.get("[");
+  return {
+    supported: true,
+    braces: {
+      open: brace?.open ?? 0,
+      close: scan.delimiters.get("}")?.close ?? 0,
+    },
+    brackets: {
+      open: bracket?.open ?? 0,
+      close: scan.delimiters.get("]")?.close ?? 0,
+    },
+    code: scan.code,
+  };
+}
+
 const TRUNCATION_MARKERS = [
   "// ... rest of",
   "// ... remaining",
@@ -183,22 +246,19 @@ export function checkStructural(content: string, _filePath: string): StructuralC
     }
   }
 
-  // Check balanced braces (C-style languages, JSON)
-  // NOTE: This counts all { and } in the file, including those inside string
-  // literals and comments. Braces within strings like '{"key": "val"}' will
-  // be counted and may produce false positives. This is advisory only — the
-  // check is not sound for all languages and content patterns.
-  const openBraces = (content.match(/\{/g) || []).length;
-  const closeBraces = (content.match(/\}/g) || []).length;
-  if (openBraces !== closeBraces) {
-    errors.push(`Unbalanced braces: ${openBraces} open, ${closeBraces} close`);
-  }
-
-  // Check balanced brackets (same limitation — counts all [ ] including in strings)
-  const openBrackets = (content.match(/\[/g) || []).length;
-  const closeBrackets = (content.match(/\]/g) || []).length;
-  if (openBrackets !== closeBrackets) {
-    errors.push(`Unbalanced brackets: ${openBrackets} open, ${closeBrackets} close`);
+  // Check balanced braces/brackets in code context only (strings, comments,
+  // templates, regex literals are ignored). Unknown language types are skipped
+  // conservatively.
+  const balance = getDelimiterBalance(content, _filePath);
+  if (balance.supported) {
+    const { open: openBraces, close: closeBraces } = balance.braces;
+    if (openBraces !== closeBraces) {
+      errors.push(`Unbalanced braces: ${openBraces} open, ${closeBraces} close`);
+    }
+    const { open: openBrackets, close: closeBrackets } = balance.brackets;
+    if (openBrackets !== closeBrackets) {
+      errors.push(`Unbalanced brackets: ${openBrackets} open, ${closeBrackets} close`);
+    }
   }
 
   return { passed: errors.length === 0, errors };
@@ -272,9 +332,11 @@ export async function runAutoValidation(
     }
   }
 
-  // Run compiler/linter diagnostics
+  // Run compiler/linter diagnostics against the actual candidate content
+  // (not a stale on-disk original in a staged pre-write context).
   let diagnostics: Diagnostic[] = [];
   let diagnosticSource = "none";
+  let diagnosticStatus: "confirmed" | "unconfirmed" | undefined;
 
   // Run format equivalence check
   let formatEquivalence: FormatEquivalenceResult = {
@@ -292,9 +354,10 @@ export async function runAutoValidation(
     const compilerRunner = getCompilerForLanguage(languageId);
     if (compilerRunner) {
       try {
-        const result: DiagnosticResult = await compilerRunner(absolutePath, cwd);
+        const result: DiagnosticResult = await compilerRunner(absolutePath, cwd, content);
         diagnostics = result.diagnostics;
         diagnosticSource = result.source;
+        diagnosticStatus = result.status;
       } catch {
         // Compiler not available or failed — skip silently
       }
@@ -366,12 +429,13 @@ export async function runAutoValidation(
   const hasSyntaxErrors = syntaxError !== null;
   const hasFormatErrors = !formatEquivalence.equivalent;
   const hasCompilerErrors = diagnostics.filter((d) => d.severity === 1).length > 0;
+  const hasUnconfirmedCompiler = diagnosticStatus === "unconfirmed";
   const hasStructuralDiffErrors = structuralDiff ? !structuralDiff.passed : false;
   const hasFakeLogicFindings = fakeLogic ? fakeLogic.findings.length > 0 : false;
-  const passed = !hasStructuralErrors && !hasSyntaxErrors && !hasCompilerErrors && !hasStructuralDiffErrors && !hasFakeLogicFindings;
+  const passed = !hasStructuralErrors && !hasSyntaxErrors && !hasCompilerErrors && !hasUnconfirmedCompiler && !hasStructuralDiffErrors && !hasFakeLogicFindings;
 
   // Only increment retry count on actual failure (matches index.ts pattern)
-  const retryCount = passed
+  const retryCount = (passed || (hasUnconfirmedCompiler && !hasStructuralErrors && !hasSyntaxErrors && !hasCompilerErrors && !hasStructuralDiffErrors && !hasFakeLogicFindings))
     ? currentCount
     : incrementRetryCount(cwd, filePath);
 
@@ -403,6 +467,9 @@ export async function runAutoValidation(
       parts.push(`${diagnosticSource}: ${warnings.length} warning(s)`);
     }
   }
+  if (hasUnconfirmedCompiler) {
+    parts.push(`Compiler could not confirm candidate diagnostics (${diagnosticSource})`);
+  }
   if (hasFakeLogicFindings && fakeLogic) {
     parts.push(`Fake logic: ${fakeLogic.findings.length} finding(s)`);
   }
@@ -422,6 +489,7 @@ export async function runAutoValidation(
     structural,
     diagnostics,
     diagnosticSource,
+    diagnosticStatus,
     retryCount,
     shouldDecompose,
     summary,

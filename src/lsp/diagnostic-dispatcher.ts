@@ -4,7 +4,9 @@
  */
 
 import { createRequire } from "node:module";
-import { dirname, resolve } from "path";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, extname, join, resolve } from "path";
 import { checkEslintDiagnostics } from "./eslint-runner.js";
 import {
   appendBounded,
@@ -26,6 +28,18 @@ export interface Diagnostic {
 export interface DiagnosticResult {
   diagnostics: Diagnostic[];
   source: string;
+  /**
+   * Reliability of this verdict for the target file:
+   * - `"confirmed"`: the compiler genuinely ran against the target, so an
+   *   empty diagnostics list means clean.
+   * - `"unconfirmed"`: the project compile failed in a way that can mask the
+   *   target's diagnostics (e.g. an unrelated parse error halting semantic
+   *   checks) AND the bounded scoped fallback could not produce a reliable
+   *   verdict. Callers must NOT treat an empty diagnostics list as a pass;
+   *   record `skipped` instead of `pass`.
+   * Lanes that never set this field leave it `undefined` (unchanged behavior).
+   */
+  status?: "confirmed" | "unconfirmed";
 }
 
 /**
@@ -85,47 +99,24 @@ export function parsePyrightOutput(output: string): Diagnostic[] {
 }
 
 /**
- * Cache of resolved tsconfig.json path per (file directory, cwd) pair.
- *
- * `findNearestTsconfig` walks ancestor directories on every call — with no
- * caching, every single edit re-does the same filesystem walk from scratch
- * even though tsconfig discovery is stable for the lifetime of a session.
- * A missing tsconfig (`null`) is cached too, so repeated edits to files
- * outside any TS project don't re-walk on every call. No TTL/invalidation:
- * this cache is scoped to the process lifetime (per-session), matching how
- * the rest of the diagnostic dispatcher already assumes a stable workspace.
- */
-const tsconfigResolutionCache = new Map<string, string | null>();
-
-/**
  * Spawn a command asynchronously with timeout support.
  */
 async function findNearestTsconfig(filePath: string, cwd: string): Promise<string | null> {
-  const cacheKey = `${dirname(filePath)}::${cwd}`;
-  const cached = tsconfigResolutionCache.get(cacheKey);
-  if (cached !== undefined) return cached;
-
-  const fromFile = await findAncestorDirWithFile(dirname(filePath), "tsconfig.json");
-  let result: string | null;
-  if (fromFile) {
-    result = resolve(fromFile, "tsconfig.json");
-  } else {
-    const fromCwd = await findAncestorDirWithFile(cwd, "tsconfig.json");
-    result = fromCwd ? resolve(fromCwd, "tsconfig.json") : null;
+  for (const start of [dirname(filePath), cwd]) {
+    let dir = resolve(start);
+    while (true) {
+      if (existsSync(resolve(dir, "tsconfig.json"))) return resolve(dir, "tsconfig.json");
+      if (existsSync(resolve(dir, "jsconfig.json"))) return resolve(dir, "jsconfig.json");
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
   }
-
-  tsconfigResolutionCache.set(cacheKey, result);
-  return result;
+  return null;
 }
 
-function resolveDiagnosticPath(candidate: string, cwd: string, tsconfigPath: string | null): string[] {
-  const resolved = new Set<string>([resolve(cwd, candidate)]);
-
-  if (tsconfigPath) {
-    resolved.add(resolve(dirname(tsconfigPath), candidate));
-  }
-
-  return [...resolved];
+function resolveDiagnosticPath(candidate: string, cwd: string, _tsconfigPath: string | null): string[] {
+  return [resolve(cwd, candidate)];
 }
 
 function isRelevantDiagnostic(
@@ -148,6 +139,259 @@ const requireForTsc = createRequire(import.meta.url);
 let cachedTscPath: string | null | undefined;
 
 /**
+ * Bounded scoped-diagnostic fallback for TypeScript projects.
+ *
+ * Project compiles (`tsc -p`) can halt semantic checking when ANY file in the
+ * program has a parse error (verified on the pinned TypeScript 6.x: a TS1xxx
+ * error in one file suppresses semantic diagnostics for every other file,
+ * while semantic errors in other files do not mask anything). That silently
+ * hides real type errors in the edit target — the target then looks clean.
+ *
+ * When that masking situation occurs, this fallback runs the SAME locally
+ * resolvable `typescript` package in a child process (so the Pi event loop and
+ * a hung compiler can never block the extension) with the project's parsed
+ * tsconfig options — identical compiler flags, no invented defaults — and asks
+ * for diagnostics scoped strictly to the target file via
+ * `getSyntacticDiagnostics(target)` / `getSemanticDiagnostics(target)`.
+ * Syntactic diagnostics suppress semantic ones for the same file, matching
+ * tsc's own behavior, so the same problem is not reported twice.
+ *
+ * The child reports `{ ok: false, reason }` when a reliable scoped verdict is
+ * impossible (unreadable/unparseable tsconfig, project references whose types
+ * cannot be resolved without a full build, unreadable target, internal error).
+ * Callers must then surface `unconfirmed` rather than a false pass.
+ */
+const SCOPED_FALLBACK_SCRIPT = `
+const [tsPath, targetPath, tsconfigPath, candidatePath] = process.argv.slice(1);
+function emit(payload) { process.stdout.write(JSON.stringify(payload)); }
+try {
+  const ts = require(tsPath);
+  const path = require("path");
+  let options, fileNames, projectReferences;
+  if (tsconfigPath) {
+    const configDiagnostics = [];
+    const configHost = { ...ts.sys, onUnRecoverableConfigFileDiagnostic: (diagnostic) => configDiagnostics.push(diagnostic) };
+    const parsed = ts.getParsedCommandLineOfConfigFile(tsconfigPath, {}, configHost);
+    if (!parsed) { emit({ ok: false, reason: "tsconfig-unreadable" }); process.exit(0); }
+    if (configDiagnostics.length > 0 || parsed.errors.length > 0) {
+      emit({ ok: false, reason: "tsconfig-parse-error" }); process.exit(0);
+    }
+    if (parsed.options.noCheck) { emit({ ok: false, reason: "type-checking-disabled" }); process.exit(0); }
+    if (parsed.projectReferences && parsed.projectReferences.length > 0) {
+      // Referenced projects need a full composite build to type-resolve;
+      // a partial program would invent module-resolution errors. No verdict.
+      emit({ ok: false, reason: "project-references-unsupported" });
+      process.exit(0);
+    }
+    const validationProgram = ts.createProgram({
+      rootNames: parsed.fileNames,
+      options: parsed.options,
+      projectReferences: parsed.projectReferences,
+    });
+    if (validationProgram.getOptionsDiagnostics().some((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error)) {
+      emit({ ok: false, reason: "compiler-options-invalid" }); process.exit(0);
+    }
+    options = { ...parsed.options, noEmit: true };
+    fileNames = parsed.fileNames;
+    if (candidatePath && !fileNames.some((fileName) => path.resolve(fileName) === path.resolve(targetPath))) {
+      fileNames.push(targetPath);
+    }
+    projectReferences = parsed.projectReferences;
+  } else {
+    // JavaScript files need an explicit opt-in; TypeScript targets retain the
+    // primary compiler's default options.
+    const extension = path.extname(targetPath).toLowerCase();
+    const isJavaScript = [".js", ".jsx", ".mjs", ".cjs"].includes(extension);
+    options = isJavaScript ? { allowJs: true, checkJs: true, noEmit: true } : { noEmit: true };
+    fileNames = [targetPath];
+  }
+  let host;
+  if (candidatePath) {
+    const fs = require("fs");
+    const candidateText = fs.readFileSync(candidatePath, "utf8");
+    const targetResolved = path.resolve(targetPath);
+    host = ts.createCompilerHost(options, true);
+    const baseGetSourceFile = host.getSourceFile.bind(host);
+    host.getSourceFile = function(fileName, languageVersion, onError, shouldCreateNewSourceFile) {
+      if (path.resolve(fileName) === targetResolved) {
+        return ts.createSourceFile(fileName, candidateText, languageVersion, true);
+      }
+      return baseGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile);
+    };
+    const baseReadFile = host.readFile.bind(host);
+    host.readFile = function(fileName) {
+      if (path.resolve(fileName) === targetResolved) return candidateText;
+      return baseReadFile(fileName);
+    };
+    const baseFileExists = host.fileExists.bind(host);
+    host.fileExists = function(fileName) {
+      if (path.resolve(fileName) === targetResolved) return true;
+      return baseFileExists(fileName);
+    };
+  }
+  let program = ts.createProgram({ rootNames: fileNames, options, host, projectReferences });
+  const projectSetupErrors = program.getOptionsDiagnostics().concat(program.getGlobalDiagnostics())
+    .filter((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error);
+  if (projectSetupErrors.length > 0) {
+    emit({ ok: false, reason: "compiler-global-error" }); process.exit(0);
+  }
+  let sourceFile = program.getSourceFile(targetPath);
+  if (!sourceFile) {
+    // Target excluded from the project: check it standalone with applicable
+    // JavaScript options so the verdict is still about the real file.
+    const extension = path.extname(targetPath).toLowerCase();
+    const isJavaScript = [".js", ".jsx", ".mjs", ".cjs"].includes(extension);
+    const standaloneOptions = isJavaScript ? { ...options, allowJs: true, checkJs: true } : options;
+    program = ts.createProgram([targetPath], standaloneOptions, host);
+    sourceFile = program.getSourceFile(targetPath);
+    if (!sourceFile) { emit({ ok: false, reason: "target-unreadable" }); process.exit(0); }
+  }
+  const globalErrors = program.getOptionsDiagnostics().concat(program.getGlobalDiagnostics())
+    .filter((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error);
+  if (globalErrors.length > 0) {
+    emit({ ok: false, reason: "compiler-global-error" }); process.exit(0);
+  }
+  if (program.getSemanticDiagnostics().some((diagnostic) => diagnostic.code === 6053)) {
+    emit({ ok: false, reason: "project-input-missing" }); process.exit(0);
+  }
+  const syntactic = program.getSyntacticDiagnostics(sourceFile);
+  // tsc suppresses semantic diagnostics for a file with syntactic errors;
+  // mirror that so the same defect is never double-reported.
+  const semantic = syntactic.length > 0 ? [] : program.getSemanticDiagnostics(sourceFile);
+  const declaration = syntactic.length === 0 && (options.declaration || options.composite || options.isolatedDeclarations)
+    ? program.getDeclarationDiagnostics(sourceFile)
+    : [];
+  const declarationCheckSkipped = sourceFile.isDeclarationFile && options.skipLibCheck === true;
+  const diagnostics = syntactic.concat(semantic, declaration).map((d) => {
+    const start = d.start !== undefined ? sourceFile.getLineAndCharacterOfPosition(d.start) : { line: 0, character: 0 };
+    const end = d.end !== undefined ? sourceFile.getLineAndCharacterOfPosition(d.end) : start;
+    return {
+      message: ts.flattenDiagnosticMessageText(d.messageText, " "),
+      code: d.code,
+      severity: d.category === ts.DiagnosticCategory.Error ? 1 : 2,
+      start: { line: start.line, character: start.character },
+      end: { line: end.line, character: end.character },
+    };
+  });
+  const javascript = [".js", ".jsx", ".mjs", ".cjs"].includes(path.extname(targetPath).toLowerCase());
+  const semanticsSkipped = sourceFile.checkJsDirective
+    ? sourceFile.checkJsDirective.enabled === false
+    : javascript && options.allowJs && !options.checkJs;
+  emit({ ok: true, checked: !semanticsSkipped && !declarationCheckSkipped, diagnostics });
+} catch (err) {
+  emit({ ok: false, reason: "fallback-error: " + (err && err.message ? String(err.message) : String(err)) });
+}
+`;
+
+interface ScopedFallbackDiagnostic {
+  message: string;
+  code: number;
+  severity: 1 | 2;
+  start: { line: number; character: number };
+  end: { line: number; character: number };
+}
+
+type ScopedFallbackResult =
+  | { kind: "checked"; diagnostics: Diagnostic[] }
+  | { kind: "cli-fallback"; reason: "typescript-unavailable" | "project-references-unsupported" }
+  | { kind: "unconfirmed"; reason: string; diagnostics?: Diagnostic[] };
+
+/**
+ * Run the bounded scoped check. Only missing TypeScript or project references
+ * may defer to the CLI; invalid config, global diagnostics, and process failure
+ * remain unconfirmed rather than being overridden by CLI target diagnostics.
+ */
+async function runScopedTscFallback(
+  filePath: string,
+  cwd: string,
+  tsconfigPath: string | null,
+  candidatePath?: string,
+): Promise<ScopedFallbackResult> {
+  const tsModulePath = resolveLocalTscPath() ? requireForTsc.resolve("typescript") : null;
+  if (!tsModulePath) return { kind: "cli-fallback", reason: "typescript-unavailable" };
+
+  const result = await safeSpawnAsync(
+    process.execPath,
+    ["-e", SCOPED_FALLBACK_SCRIPT, tsModulePath, resolve(filePath), tsconfigPath ?? "", candidatePath ?? ""],
+    {
+      cwd,
+      timeout: 60000,
+    },
+  );
+
+  if (result.status !== 0) return { kind: "unconfirmed", reason: "scoped-process-failed" };
+  try {
+    const parsed = JSON.parse(result.stdout) as {
+      ok?: boolean;
+      reason?: string;
+      checked?: boolean;
+      diagnostics?: ScopedFallbackDiagnostic[];
+    };
+    if (!parsed.ok || !Array.isArray(parsed.diagnostics)) {
+      if (parsed.reason === "project-references-unsupported") {
+        return { kind: "cli-fallback", reason: parsed.reason };
+      }
+      return { kind: "unconfirmed", reason: parsed.reason ?? "scoped-result-invalid" };
+    }
+    const diagnostics = parsed.diagnostics.map((diagnostic) => ({
+      message: diagnostic.message,
+      severity: diagnostic.severity,
+      range: { start: diagnostic.start, end: diagnostic.end },
+      source: "tsc",
+      filePath: resolve(filePath),
+    }));
+    return parsed.checked === false
+      ? { kind: "unconfirmed", reason: "target-semantics-skipped", diagnostics }
+      : { kind: "checked", diagnostics };
+  } catch {
+    return { kind: "unconfirmed", reason: "scoped-result-invalid" };
+  }
+}
+
+/** True when explicit candidate content differs from the on-disk file. */
+function candidateDiffersFromDisk(filePath: string, content?: string): boolean {
+  if (content === undefined) return false;
+  try {
+    return readFileSync(filePath, "utf8") !== content;
+  } catch {
+    return true;
+  }
+}
+
+/** Check an in-memory TypeScript/JS candidate without mutating the workspace. */
+async function checkTscCandidateContent(
+  filePath: string,
+  cwd: string,
+  content: string,
+): Promise<DiagnosticResult> {
+  const tsconfigPath = await findNearestTsconfig(filePath, cwd);
+  const dir = mkdtempSync(join(tmpdir(), "smart-edit-tsc-candidate-"));
+  const candidatePath = join(dir, "candidate" + (extname(filePath) || ".ts"));
+  try {
+    writeFileSync(candidatePath, content, "utf8");
+    const scoped = await runScopedTscFallback(filePath, cwd, tsconfigPath, candidatePath);
+    if (scoped.kind === "checked") {
+      return {
+        diagnostics: scoped.diagnostics,
+        source: scoped.diagnostics.length > 0 ? "tsc" : "none",
+        status: "confirmed",
+      };
+    }
+    return {
+      diagnostics: scoped.kind === "unconfirmed" ? scoped.diagnostics ?? [] : [],
+      source: scoped.kind === "unconfirmed" && (scoped.diagnostics?.length ?? 0) > 0 ? "tsc" : "none",
+      status: "unconfirmed",
+    };
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+}
+
+/**
  * Absolute path to the repo-local tsc entrypoint, or `null` when the
  * `typescript` package cannot be resolved. Spawning tsc by absolute path
  * (via `process.execPath`) keeps diagnostics independent of the spawn
@@ -167,13 +411,46 @@ function resolveLocalTscPath(): string | null {
 
 /**
  * Run TypeScript compiler and get diagnostics.
+ *
+ * A target with no CLI diagnostics is only confirmed clean when a bounded
+ * scoped fallback can verify that the applicable project options are valid
+ * and that the target was actually checked. This also recovers semantic errors
+ * masked by parse failures elsewhere in the project. If the fallback cannot
+ * produce a reliable verdict, the result is `unconfirmed`, never a false pass.
  */
 export async function checkTscDiagnostics(
   filePath: string,
-  cwd: string
+  cwd: string,
+  content?: string,
 ): Promise<DiagnosticResult> {
+  if (candidateDiffersFromDisk(filePath, content)) {
+    return checkTscCandidateContent(filePath, cwd, content as string);
+  }
   const tsconfigPath = await findNearestTsconfig(filePath, cwd);
+  const scoped = await runScopedTscFallback(filePath, cwd, tsconfigPath);
+  if (scoped.kind === "checked") {
+    return {
+      diagnostics: scoped.diagnostics,
+      source: scoped.diagnostics.length > 0 ? "tsc" : "none",
+      status: "confirmed",
+    };
+  }
+  if (scoped.kind === "unconfirmed") {
+    return {
+      diagnostics: scoped.diagnostics ?? [],
+      source: (scoped.diagnostics?.length ?? 0) > 0 ? "tsc" : "none",
+      status: "unconfirmed",
+    };
+  }
 
+  // The CLI cannot reveal whether a declaration target's diagnostics were
+  // suppressed by skipLibCheck, so it cannot confirm an empty result here.
+  if (extname(filePath).toLowerCase() === ".d.ts") {
+    return { diagnostics: [], source: "none", status: "unconfirmed" };
+  }
+
+  // Keep the compiler CLI as a best-effort diagnostic source when the scoped
+  // API cannot construct a reliable program (for example, project references).
   const tscArgs = tsconfigPath
     ? ["--noEmit", "--pretty", "false", "-p", tsconfigPath]
     : ["--noEmit", "--pretty", "false", filePath];
@@ -193,31 +470,92 @@ export async function checkTscDiagnostics(
   const diagnostics = parseTscOutput(output).filter((diagnostic) =>
     isRelevantDiagnostic(diagnostic, filePath, cwd, tsconfigPath),
   );
-  
-  return {
-    diagnostics,
-    source: diagnostics.length > 0 ? "tsc" : "none",
-  };
+
+  if (diagnostics.length > 0) {
+    return { diagnostics, source: "tsc", status: "confirmed" };
+  }
+
+  // Provider unavailable/timeout/project parse prevents a reliable check:
+  // never a false pass.
+  return { diagnostics: [], source: "none", status: "unconfirmed" };
 }
 
 /**
  * Run pyright and get diagnostics.
  */
+/** Parse Python candidate content without running it, including when pyright
+ * is unavailable. This is syntax-only (not a semantic/typecheck verdict).
+ * Never place staged files inside the user's workspace. */
+async function checkPythonCandidateSyntax(
+  filePath: string,
+  cwd: string,
+  content: string,
+): Promise<DiagnosticResult> {
+  const dir = mkdtempSync(join(tmpdir(), "smart-edit-python-syntax-"));
+  const target = join(dir, "candidate.py");
+  const script = [
+    "import ast, json, sys",
+    "try:",
+    "    ast.parse(open(sys.argv[1], encoding='utf-8').read())",
+    "    print(json.dumps({'ok': True}))",
+    "except SyntaxError as e:",
+    "    print(json.dumps({'ok': False, 'message': e.msg, 'line': e.lineno or 1, 'column': e.offset or 1}))",
+  ].join("\n");
+  try {
+    writeFileSync(target, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    for (const command of ["python3", "python"]) {
+      const result = await safeSpawnAsync(command, ["-I", "-c", script, target], { cwd, timeout: 10000 });
+      if (result.status !== 0) continue;
+      try {
+        const parsed = JSON.parse(result.stdout) as { ok: boolean; message?: string; line?: number; column?: number };
+        if (parsed.ok === true) return { diagnostics: [], source: "python-ast", status: "confirmed" };
+        if (parsed.ok === false && typeof parsed.message === "string") {
+          const line = Math.max(0, (parsed.line ?? 1) - 1);
+          const character = Math.max(0, (parsed.column ?? 1) - 1);
+          return { diagnostics: [{ message: parsed.message, severity: 1, source: "python-ast", filePath,
+            range: { start: { line, character }, end: { line, character: character + 1 } } }],
+            source: "python-ast", status: "confirmed" };
+        }
+      } catch { /* no trustworthy parse result */ }
+    }
+    return { diagnostics: [], source: "python-ast", status: "unconfirmed" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function checkPyrightDiagnostics(
   filePath: string,
-  cwd: string
+  cwd: string,
+  content?: string,
 ): Promise<DiagnosticResult> {
-  const result = await safeSpawnAsync("pyright", ["--outputjson", filePath], {
-    cwd,
-    timeout: 60000,
-  });
+  const syntax = content === undefined ? undefined : await checkPythonCandidateSyntax(filePath, cwd, content);
+  if (syntax && (syntax.status !== "confirmed" || syntax.diagnostics.length || candidateDiffersFromDisk(filePath, content))) {
+    return syntax; // staged validation is explicitly syntax-only; semantic check can run after write.
+  }
+  const result = await safeSpawnAsync("pyright", ["--outputjson", filePath], { cwd, timeout: 60000 });
+  try {
+    const output = JSON.parse(result.stdout || result.stderr || "") as { generalDiagnostics?: unknown[] };
+    if ((result.status === 0 || result.status === 1) && Array.isArray(output.generalDiagnostics)) {
+      return { diagnostics: parsePyrightOutput(result.stdout || result.stderr || ""), source: "pyright", status: "confirmed" };
+    }
+  } catch { /* missing pyright, timeout, or malformed output is not confirmation */ }
+  return syntax ?? { diagnostics: [], source: "pyright", status: "unconfirmed" };
+}
 
-  const diagnostics = parsePyrightOutput(result.stdout || result.stderr || "");
-
-  return {
-    diagnostics,
-    source: diagnostics.length > 0 ? "pyright" : "none",
-  };
+/** Validate JSON's actual in-memory candidate (balanced delimiters alone are not syntax). */
+export async function checkJsonDiagnostics(filePath: string, _cwd: string, content?: string): Promise<DiagnosticResult> {
+  let text: string;
+  try { text = content ?? readFileSync(filePath, "utf8"); }
+  catch { return { diagnostics: [], source: "json-parse", status: "unconfirmed" }; }
+  try {
+    JSON.parse(text);
+    return { diagnostics: [], source: "json-parse", status: "confirmed" };
+  } catch (error) {
+    return { diagnostics: [{ message: String(error), severity: 1, source: "json-parse", filePath,
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } } }],
+      source: "json-parse", status: "confirmed" };
+  }
 }
 
 /**
@@ -225,8 +563,12 @@ export async function checkPyrightDiagnostics(
  */
 export async function checkCargoDiagnostics(
   filePath: string,
-  cwd: string
+  cwd: string,
+  content?: string,
 ): Promise<DiagnosticResult> {
+  if (candidateDiffersFromDisk(filePath, content)) {
+    return { diagnostics: [], source: "none", status: "unconfirmed" };
+  }
   const cargoRoot = (await findAncestorDirWithFile(dirname(filePath), "Cargo.toml")) ?? cwd;
   const result = await safeSpawnAsync("cargo", ["check", "--message-format=json", "--quiet"], {
     cwd: cargoRoot,
@@ -288,8 +630,12 @@ export async function checkCargoDiagnostics(
  */
 export async function checkGoVetDiagnostics(
   filePath: string,
-  cwd: string
+  cwd: string,
+  content?: string,
 ): Promise<DiagnosticResult> {
+  if (candidateDiffersFromDisk(filePath, content)) {
+    return { diagnostics: [], source: "none", status: "unconfirmed" };
+  }
   const goPackageDir = dirname(filePath);
   const result = await safeSpawnAsync("go", ["vet", "."], {
     cwd: goPackageDir || cwd,
@@ -334,6 +680,8 @@ export function getCompilerForLanguage(languageId: string) {
       return checkTscDiagnostics;
     case "python":
       return checkPyrightDiagnostics;
+    case "json":
+      return checkJsonDiagnostics;
     case "rust":
       return checkCargoDiagnostics;
     case "go":
@@ -367,8 +715,12 @@ export function getLinterForLanguage(languageId: string) {
  */
 export async function checkRubocopDiagnostics(
   filePath: string,
-  cwd: string
+  cwd: string,
+  content?: string,
 ): Promise<DiagnosticResult> {
+  if (candidateDiffersFromDisk(filePath, content)) {
+    return { diagnostics: [], source: "none", status: "unconfirmed" };
+  }
   const result = await safeSpawnAsync("rubocop", ["--format", "json", filePath], {
     cwd,
     timeout: 60000,

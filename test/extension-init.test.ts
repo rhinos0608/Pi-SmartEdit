@@ -14,6 +14,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync, readFileSy
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -941,3 +942,64 @@ test("checkPostEditDiagnostics status covers all required variants via mocked ma
   assert.notEqual(rConfirmed.status, rNone.status);
 });
 
+
+
+// Native Pi children have ctx.cwd different from the host process cwd.
+test("isolated git worktrees keep read authority and relative writes scoped per session", async () => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "smartedit-worktrees-")));
+  const parent = join(base, "parent");
+  const left = join(base, "left");
+  const right = join(base, "right");
+  const content = "one\ntwo\nthree\nfour\n";
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: parent, stdio: "pipe" });
+  mkdirSync(parent);
+  git("init", "-q");
+  writeFileSync(join(parent, "a.txt"), content);
+  git("add", "a.txt");
+  git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture");
+  git("worktree", "add", "-q", "--detach", left, "HEAD");
+  git("worktree", "add", "-q", "--detach", right, "HEAD");
+  const open = async (cwd: string, name: string) => {
+    const pi = createMockPI();
+    init(pi);
+    const sessionFilePath = join(base, name + ".jsonl");
+    writeFileSync(sessionFilePath, "");
+    const ctx = { cwd, sessionManager: { getSessionFile: () => sessionFilePath } };
+    await [...pi._events.get("session_start")!][0]({}, ctx);
+    return { pi, ctx, sessionFilePath, result: [...pi._events.get("tool_result")!][0],
+      edit: pi._tools.get("edit")! };
+  };
+  const a = await open(left, "a");
+  const b = await open(right, "b");
+  try {
+    const envelope = makeLineRangeEnvelope({
+      sessionFilePath: a.sessionFilePath, canonicalRoot: left,
+      canonicalFile: join(left, "a.txt"), content,
+    });
+    await Promise.all([
+      a.result({ toolName: "read", input: { path: "a.txt", offset: 1, limit: 2 },
+        content: [{ type: "text", text: "one\ntwo" }], details: { workspaceEvidence: envelope } }, a.ctx),
+      b.result({ toolName: "read", details: { workspaceEvidence: envelope } }, b.ctx),
+    ]);
+    const rejected = await b.edit.execute("foreign", { path: "a.txt", edits: [{ oldText: "one", newText: "wrong" }] }, undefined, undefined, b.ctx);
+    assert.equal(rejected.details.status.kind, "rejected");
+    const outOfRange = await a.edit.execute("out-of-range", { path: "a.txt", edits: [{ oldText: "four", newText: "wrong" }] }, undefined, undefined, a.ctx);
+    assert.equal(outOfRange.details.status.kind, "rejected");
+    const applied = await a.edit.execute("in-range", { path: "a.txt", edits: [{ oldText: "one", newText: "ONE" }] }, undefined, undefined, a.ctx);
+    assert.equal(applied.details.status.kind, "applied", JSON.stringify(applied.content));
+    assert.equal(readFileSync(join(left, "a.txt"), "utf8"), content.replace("one", "ONE"));
+    assert.equal(readFileSync(join(right, "a.txt"), "utf8"), content);
+    assert.equal(readFileSync(join(parent, "a.txt"), "utf8"), content);
+    writeFileSync(join(right, "new.txt"), "new\n");
+    const write = await b.result({ toolName: "write", toolCallId: "child-write", input: { path: "new.txt" },
+      content: [{ type: "text", text: "Successfully wrote" }] }, b.ctx) as { details?: { workspaceEvidence?: WorkspaceEvidenceEnvelope } };
+    assert.equal(write.details?.workspaceEvidence?.canonicalWorkspaceRoot, right);
+    assert.equal(write.details?.workspaceEvidence?.resources[0]?.canonicalPath, join(right, "new.txt"));
+    const immediate = await b.edit.execute("child-edit", { path: "new.txt", edits: [{ oldText: "new", newText: "NEW" }] }, undefined, undefined, b.ctx);
+    assert.equal(immediate.details.status.kind, "applied");
+    assert.equal(readFileSync(join(right, "new.txt"), "utf8"), "NEW\n");
+  } finally {
+    await Promise.all([a, b].map(({pi}) => [...pi._events.get("session_shutdown")!][0]()));
+    rmSync(base, { recursive: true, force: true });
+  }
+});
