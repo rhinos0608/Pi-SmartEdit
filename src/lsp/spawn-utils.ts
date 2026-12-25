@@ -1,3 +1,4 @@
+import { ownedOptions, stopOwnedChild } from "../owned-child.js";
 import { spawn } from "child_process";
 import { existsSync } from "fs";
 import { access } from "fs/promises";
@@ -161,39 +162,12 @@ export function safeSpawnAsync(
     const targets = buildSpawnTargets(command, args);
     let index = 0;
 
-    if (options.timeout) {
-      timeoutId = setTimeout(() => {
-        timedOut = true;
-        try {
-          const target = activeChild;
-          if (process.platform === "win32" && target?.pid !== undefined) {
-            // Batch shims run under cmd.exe: killing the direct child alone
-            // orphans the real process. taskkill /t fells the whole tree.
-            try {
-              const killer = spawn("taskkill", ["/pid", String(target.pid), "/t", "/f"], {
-                stdio: "ignore",
-              });
-              killer.on("error", () => {
-                try {
-                  target.kill("SIGKILL");
-                } catch {
-                  // Fallback kill failed; close event or finish(-1) settles.
-                }
-              });
-              killer.unref?.();
-            } catch {
-              target.kill("SIGKILL");
-            }
-          } else {
-            target?.kill("SIGKILL");
-          }
-        } catch {
-          // A throwing kill delivers no terminal event; settle here to honor
-          // the documented timeout contract instead of hanging the promise.
-          finish(-1);
-        }
-      }, options.timeout);
-    }
+    const budget = options.timeout;
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      if (activeChild) stopOwnedChild(activeChild);
+      finish(-1);
+    }, budget && Number.isFinite(budget) && budget > 0 ? budget : 30_000);
 
     const finish = (status: number | null): void => {
       if (settled) return;
@@ -221,7 +195,7 @@ export function safeSpawnAsync(
         return;
       }
       const child = spawn(target.command, target.args, {
-        cwd: options.cwd,
+        ...ownedOptions, cwd: options.cwd,
         stdio: ["ignore", "pipe", "pipe"],
         windowsVerbatimArguments: target.windowsVerbatimArguments,
       });

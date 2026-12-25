@@ -9,7 +9,7 @@
 
 import { resolve, dirname } from "path";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "fs";
-import { spawn } from "child_process";
+import { runCommand } from "./command-runner.js";
 import { randomUUID } from "crypto";
 import { tmpdir } from "os";
 import { diffLines, type Change } from "diff";
@@ -270,41 +270,10 @@ async function runFormatterCommand(
   args: string[],
   cwd: string,
 ): Promise<{ success: boolean; error?: string }> {
-  return new Promise((resolve) => {
-    const child = spawn(args[0], args.slice(1), {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'] as ['ignore', 'pipe', 'pipe'],
-      shell: false,
-    });
-
-    let stderr = '';
-
-    if (child.stderr) {
-      child.stderr.setEncoding('utf-8');
-      child.stderr.on('data', (data: string) => {
-        stderr += data;
-      });
-    }
-
-    child.on('close', (code) => {
-      if (code === 0) {
-        resolve({ success: true });
-      } else {
-        resolve({ success: false, error: stderr.trim() || `Exit code: ${code}` });
-      }
-    });
-
-    child.on('error', (err) => {
-      resolve({ success: false, error: err.message });
-    });
-
-    // Timeout after 30 seconds, unref'd so it doesn't keep process alive
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      resolve({ success: false, error: 'Formatter timed out' });
-    }, 30_000);
-    timer.unref();
-  });
+  const result = await runCommand(args[0], args.slice(1), { cwd, timeoutMs: 30_000 });
+  if (result.timedOut) return { success: false, error: "Formatter timed out" };
+  return result.status === 0 ? { success: true }
+    : { success: false, error: result.stderr.trim() || "Formatter failed" };
 }
 
 /**

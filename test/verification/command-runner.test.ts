@@ -51,3 +51,22 @@ describe("command-runner", () => {
     });
   });
 });
+
+it("terminates the verification worker behind a launcher", async () => {
+  const result = await runCommand(NODE, ["-e", `
+    const worker = require("node:child_process").spawn(process.execPath,
+      ["-e", "setTimeout(() => {}, 10000)"], { stdio: "inherit" });
+    console.log(worker.pid);
+  `], { timeoutMs: 1200 });
+  assert.ok(result.timedOut);
+  const pid = Number(result.stdout.trim());
+  assert.ok(pid > 1);
+  for (let i = 0; i < 60; i++) {
+    try { process.kill(pid, 0); } catch (e) {
+      assert.equal((e as NodeJS.ErrnoException).code, "ESRCH");
+      return;
+    }
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.fail("verification worker survived timeout");
+});

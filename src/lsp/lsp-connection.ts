@@ -1,3 +1,4 @@
+import { ownedOptions, stopOwnedChild } from "../owned-child.js";
 /**
  * LSP Connection — Zero-dependency JSON-RPC over stdio.
  *
@@ -68,7 +69,7 @@ export class LSPConnection {
     const target = buildPersistentSpawnTarget(command, args);
     const { stdio: _ignoredStdio, windowsVerbatimArguments: _ignoredVerbatim, ...restOptions } = options ?? {};
     this.process = spawn(target.command, target.args, {
-      ...restOptions,
+      ...restOptions, ...ownedOptions,
       stdio: ["pipe", "pipe", "pipe"],
       ...(target.windowsVerbatimArguments !== undefined
         ? { windowsVerbatimArguments: target.windowsVerbatimArguments }
@@ -313,7 +314,7 @@ export class LSPConnection {
     await new Promise((r) => setTimeout(r, 50)); // brief drain window
 
     this.process.stdin?.end();
-    this.process.kill();
+    stopOwnedChild(this.process);
     this.closed = true;
     this.pending.clear();
     this.notificationHandlers.clear();
@@ -351,7 +352,7 @@ export class LSPConnection {
       this.closed = true;
       for (const cleanup of this.cleanupHandlers) { cleanup(); }
       this.cleanupHandlers = [];
-      try { this.process.kill(); } catch { /* already dead */ }
+      try { stopOwnedChild(this.process); } catch { /* already dead */ }
       return;
     }
     this.buffer = appended;

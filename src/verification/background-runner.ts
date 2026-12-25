@@ -1,3 +1,4 @@
+import { ownedOptions, stopOwnedChild } from "../owned-child.js";
 /**
  * Background verification run tracker.
  *
@@ -92,13 +93,13 @@ export class BackgroundRunRegistry {
 
     const promise = new Promise<VerificationRunStatus>((resolve, reject) => {
       const [cmd, ...args] = command;
-      const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(cmd, args, { ...ownedOptions, stdio: ["ignore", "pipe", "pipe"] });
       const run: ManagedRun = { runId, startedAt, command, resolve, reject, child };
 
       // Timeout guard
       run.timer = setTimeout(() => {
         if (child && !child.killed) {
-          child.kill("SIGKILL");
+          stopOwnedChild(child);
         }
         this.finalize(runId, {
           runId,
@@ -114,7 +115,7 @@ export class BackgroundRunRegistry {
           ],
           summary: `Timed out after ${actualTimeout}ms. Command: ${command.join(" ")}`,
         });
-      }, actualTimeout + 1_000); // extra 1s grace for SIGKILL delivery
+      }, actualTimeout);
 
       this.runs.set(runId, run);
       this.activeCount++;
@@ -253,7 +254,7 @@ export class BackgroundRunRegistry {
 
     // Kill the child process if still running
     if (run.child && !run.child.killed) {
-      run.child.kill("SIGKILL");
+      stopOwnedChild(run.child);
     }
 
     this.finalize(runId, {

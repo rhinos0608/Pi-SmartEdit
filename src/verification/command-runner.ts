@@ -1,3 +1,4 @@
+import { ownedOptions, stopOwnedChild } from "../owned-child.js";
 /**
  * Bounded command runner.
  *
@@ -69,13 +70,13 @@ export async function runCommand(
     const child = spawn(command, args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
-      shell: false,
+      ...ownedOptions, shell: false,
     });
 
     const timer = setTimeout(() => {
       if (!settled) {
         timedOut = true;
-        child.kill("SIGKILL");
+        stopOwnedChild(child);
         // Give the process 500ms to die before resolving
         setTimeout(() => {
           if (!settled) {
