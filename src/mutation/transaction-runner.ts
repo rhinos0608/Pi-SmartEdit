@@ -69,6 +69,7 @@ export interface RunPatchTransactionArgs {
     readonly envelope: WorkspaceEvidenceEnvelope | null;
     readonly priorStore: PriorAuthorityStore | null;
     readonly tool: MutationToolIdentity;
+    readonly signal?: AbortSignal;
     /** Live groups array; mutation operations may add planned edits in place. */
     readonly groups: MutationGroup[];
     readonly resourceIntents: ReadonlyArray<MutationResourceIntent>;
@@ -120,6 +121,8 @@ function armJournalIntents(transaction: EditTransaction, transactionId: string):
 
 export async function runPatchTransaction(args: RunPatchTransactionArgs): Promise<RunPatchTransactionResult> {
     const { deps, ctx, toolCallId, tool, evidenceRefForDetails, canonicalRoot, envelope, priorStore, groups, resourceIntents, operations, state, stream } = args;
+    // A cancelled call cannot start recovery or a transaction.
+    args.signal?.throwIfAborted();
     const createdPaths = new Set(resourceIntents.filter((intent) => intent.kind === "create-new").map((intent) => intent.canonicalPath));
     const observationPaths = resourceIntents.filter((intent) => intent.kind === "observe-source").map((intent) => intent.canonicalPath);
     const { checks, diagnostics, usedEvidence, invalidations } = state;
@@ -182,6 +185,8 @@ export async function runPatchTransaction(args: RunPatchTransactionArgs): Promis
     let rollbackInfo: { ok: boolean; reason?: string } | undefined;
 
     try {
+        // Lock acquisition may have waited while the agent was cancelled.
+        args.signal?.throwIfAborted();
         // Create-new race guard: a path planned as `create-new` must still
         // be absent in the begin snapshot. If it exists now, another writer
         // won the race between planning and begin — reject as a conflict
@@ -226,6 +231,7 @@ export async function runPatchTransaction(args: RunPatchTransactionArgs): Promis
         // Per-mutation hook: each intent durable BEFORE its fs op.
         armJournalIntents(transaction, transaction.transactionId);
         for (const operation of operations) {
+            args.signal?.throwIfAborted();
             const applied = operation({ transaction, groups, priorStore, envelope, evidenceRefForDetails, toolCallId, tool, checks, diagnostics, usedEvidence, invalidations });
             if (!applied.ok) return { ok: false, result: applied.result };
         }
@@ -235,6 +241,7 @@ export async function runPatchTransaction(args: RunPatchTransactionArgs): Promis
         // never a copy.
         const groupAppState = state;
         for (const group of groups) {
+            args.signal?.throwIfAborted();
             // Write-failure outbox: executeEditGroup marks outcome.committed
             // ONLY on the write-failure path (immediate rollback already
             // done inside); every other terminal leaves committed=false so
@@ -256,6 +263,8 @@ export async function runPatchTransaction(args: RunPatchTransactionArgs): Promis
         // release and a fresh post-commit disk read, which would corrupt
         // afterSha with someone else's write.
         const undoRecords = await transaction.getUndoRecords().catch(() => []);
+        // Last cancellation boundary: finally rolls back before the durable commit mark.
+        args.signal?.throwIfAborted();
         // Mark COMMITTED while locks still held (writes already durable).
         // A commit-mark failure is FATAL, never advisory: the journal still
         // reads PREPARED, so acknowledging success would let a later crash

@@ -33,11 +33,14 @@ export interface MutationKernelInvocation {
 export async function executeMutationKernel(deps: PatchToolDeps, invocation: MutationKernelInvocation): Promise<PatchResult> {
     const { toolCallId, ctx, onUpdate } = invocation;
     const stream = (text: string) => { onUpdate?.({ content: [{ type: "text", text }] }); };
+    // Respect cancellation before evidence planning, and again before transaction.
+    invocation.signal?.throwIfAborted();
     const prep = await invocation.prepare({ signal: invocation.signal, stream });
+    invocation.signal?.throwIfAborted();
     if (!prep.ok) return prep.result;
     const prepared = prep.value;
     const txResult = await runPatchTransaction({
-        deps, ctx, toolCallId, tool: invocation.tool,
+        deps, ctx, toolCallId, tool: invocation.tool, signal: invocation.signal,
         evidenceRefForDetails: prepared.evidenceRefForDetails,
         canonicalRoot: prepared.canonicalRoot,
         envelope: prepared.envelope, priorStore: prepared.priorStore,
