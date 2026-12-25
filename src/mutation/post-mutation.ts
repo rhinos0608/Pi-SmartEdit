@@ -21,10 +21,11 @@ export function formatBoundedDiagnostics(
   max: number = MAX_CONTENT_DIAGNOSTICS,
 ): string {
   if (!diagnostics || diagnostics.length === 0) return "";
-  const shown = diagnostics.slice(0, max);
+  const unique = [...new Set(diagnostics)];
+  const shown = unique.slice(0, max);
   const lines = shown.map((d) => `  • ${d}`);
-  if (diagnostics.length > max) {
-    lines.push(`  ... and ${diagnostics.length - max} more diagnostic(s)`);
+  if (unique.length > max) {
+    lines.push(`  ... and ${unique.length - max} more diagnostic(s)`);
   }
   return ["", "Post-edit diagnostics:", ...lines].join("\n");
 }

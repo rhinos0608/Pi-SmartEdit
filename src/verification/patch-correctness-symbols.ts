@@ -287,8 +287,15 @@ function findAddedCalls(oldCalls: Set<string>, newCalls: Set<string>): Set<strin
   return added;
 }
 
+// Python builtins are runtime bindings, not imports.
+const KNOWN_GLOBALS_PYTHON = new Set(
+  "abs all any ascii bin bool breakpoint bytearray bytes callable chr classmethod compile complex delattr dict dir divmod enumerate eval exec filter float format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len list locals map max memoryview min next object oct open ord pow print property range repr reversed round set setattr slice sorted staticmethod str sum super tuple type vars zip __import__ aiter anext".split(" "),
+);
+
 function resolveKnownGlobals(lang: string): Set<string> {
-  return isTsLike(lang) ? KNOWN_GLOBALS_TS : new Set<string>();
+  if (isTsLike(lang)) return KNOWN_GLOBALS_TS;
+  if (lang === "python") return KNOWN_GLOBALS_PYTHON;
+  return new Set<string>();
 }
 
 const RUNTIME_DECLARATION_PATTERNS = [

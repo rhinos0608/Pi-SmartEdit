@@ -60,3 +60,21 @@ test("appendDiagnosticsToContent: coerces a non-string existing text value", () 
   const result = appendDiagnosticsToContent(content, " tail");
   assert.equal(result[0]!.text, "42 tail");
 });
+
+test("bounded diagnostics deduplicate exact messages before truncation", () => {
+  const block = formatBoundedDiagnostics(["same", "same", "different"], 2);
+  assert.equal(block.split("same").length, 2);
+  assert.match(block, /different/);
+  assert.doesNotMatch(block, /more diagnostic/);
+});
+
+import { resolve } from "node:path";
+import { formatCompilerDiagnostic } from "../src/extension/final-lanes.js";
+test("compiler diagnostics retain the dependent file location", () => {
+  const cwd = process.cwd();
+  const dependent = resolve(cwd, "dependent.ts");
+  const edited = resolve(cwd, "edited.ts");
+  const d = { source: "tsc", filePath: "dependent.ts", range: { start: { line: 6 } }, message: "bad type" };
+  assert.equal(formatCompilerDiagnostic(d, edited, cwd), `tsc ${dependent}:7: bad type`);
+  assert.equal(formatCompilerDiagnostic({...d, filePath: undefined}, edited, cwd), `tsc ${edited}:7: bad type`);
+});

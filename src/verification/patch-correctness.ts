@@ -82,6 +82,12 @@ export function checkPatchCorrectness(
   changedSymbols?: string[],
 ): PatchCorrectnessResult {
   try {
+    // Markdown/text is prose, not a programming grammar: apostrophes, fenced
+    // snippets and unmatched punctuation are legal. Provider diagnostics remain
+    // available independently; do not run generic code heuristics on prose.
+    if (["markdown", "plaintext", "text"].includes(languageId.toLowerCase())) {
+      return safePass("Code heuristics not applicable to prose");
+    }
     const config = getLangConfig(languageId);
     const warnings: string[] = [];
 
@@ -184,17 +190,17 @@ export function checkPatchCorrectness(
 /**
  * Safe default returned on any error.
  */
-function safePass(): PatchCorrectnessResult {
+function safePass(detail = "Check skipped due to error"): PatchCorrectnessResult {
   return {
     passed: true,
     warnings: [],
     checks: {
-      unbalancedDelimiters: { passed: true, details: "Check skipped due to error" },
-      duplicateDeclarations: { passed: true, details: "Check skipped due to error" },
-      orphanedReferences: { passed: true, details: "Check skipped due to error" },
-      importConsistency: { passed: true, details: "Check skipped due to error" },
-      syntaxSanity: { passed: true, details: "Check skipped due to error" },
-      zeroValuePlaceholders: { passed: true, details: "Check skipped due to error" },
+      unbalancedDelimiters: { passed: true, details: detail },
+      duplicateDeclarations: { passed: true, details: detail },
+      orphanedReferences: { passed: true, details: detail },
+      importConsistency: { passed: true, details: detail },
+      syntaxSanity: { passed: true, details: detail },
+      zeroValuePlaceholders: { passed: true, details: detail },
     },
   };
 }

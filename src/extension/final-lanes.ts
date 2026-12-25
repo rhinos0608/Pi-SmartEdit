@@ -35,6 +35,12 @@ export type FinalLaneContext = {
   diagnosticsClient: ReturnType<typeof createSmartReadDiagnosticsClient> | null;
 };
 
+/** Keep provider-reported locations, including errors in dependent files. */
+export function formatCompilerDiagnostic(d: { source?: string; filePath?: string; range: { start: { line: number } }; message: string }, editedPath: string, cwd: string): string {
+  const diagnosticPath = d.filePath ? resolve(cwd, d.filePath) : editedPath;
+  return `${d.source ?? "compiler"} ${diagnosticPath}:${d.range.start.line + 1}: ${d.message}`;
+}
+
 /** runFinalSuccessLanes seam: per-file diagnostics + evidence finalization. */
 export async function runSingleFileFinalLanes(file: FinalLaneFile, ctx: FinalLaneContext): Promise<void> {
   const languageId = detectLanguageFromExtension(file.path);
@@ -70,7 +76,7 @@ export async function runSingleFileFinalLanes(file: FinalLaneFile, ctx: FinalLan
       outcome,
       detail: `${result.diagnostics.length} diagnostic(s), ${result.source}${unconfirmed ? ", unconfirmed" : ""}`,
     });
-    ctx.diagnostics.push(...result.diagnostics.map((d) => `${d.source} ${file.path}:${d.range.start.line + 1}: ${d.message}`));
+    ctx.diagnostics.push(...result.diagnostics.map((d) => formatCompilerDiagnostic(d, file.path, ctx.cwd)));
     for (const diagnostic of result.diagnostics) {
       if (!diagnostic.filePath) continue;
       let canonicalDiagPath: string;

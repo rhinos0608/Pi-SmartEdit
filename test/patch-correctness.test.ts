@@ -132,3 +132,15 @@ describe("patch-correctness golden: warning order + assembly", () => {
     assert.strictEqual(r.checks.duplicateDeclarations.passed, true);
   });
 });
+
+it('Markdown prose apostrophes and unmatched punctuation do not trigger code checks', () => {
+  const result = checkPatchCorrectness("old", "We don't need a ( here. `unfinished", "markdown");
+  assert.equal(result.passed, true);
+  assert.deepEqual(result.warnings, []);
+});
+it('Python builtins are not missing imports, but unknown calls remain warnings', () => {
+  const r = checkPatchCorrectness("x = 1", "x = 1\ny = isinstance(x, int)", "python");
+  assert.equal(r.checks.importConsistency.passed, true);
+  const bad = checkPatchCorrectness("x = 1", "x = missing_runtime_import(x)", "python");
+  assert.equal(bad.checks.importConsistency.passed, false);
+});
