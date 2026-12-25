@@ -1,4 +1,4 @@
-import { constants, realpathSync, statSync, type Stats } from "node:fs";
+import { closeSync, fstatSync, openSync, constants, realpathSync, statSync, type Stats } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { createHash } from "node:crypto";
 
@@ -36,9 +36,21 @@ export interface OriginFileIo {
   open(path: string, flags: string | number): Promise<OriginFileHandle>;
 }
 
+export function statOriginPath(path: string): Stats {
+  // Windows path stat can report dev=0 while handle stat returns the volume ID.
+  // Compare two handle stats so both device and file identity remain checked.
+  if (process.platform !== "win32") return statSync(path);
+  const fd = openSync(path, "r");
+  try {
+    return fstatSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const nodeOriginFileIo: OriginFileIo = {
   realpath: (path) => realpathSync(path),
-  stat: (path) => statSync(path),
+  stat: statOriginPath,
   open: async (path, flags) => open(path, flags),
 };
 

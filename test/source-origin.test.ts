@@ -1,10 +1,11 @@
+import { statOriginPath } from "../src/patch/source-origin.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, open as fsOpen, rename, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import {
   readBoundedOriginFileWithIo,
   type OriginFileHandle,
@@ -33,7 +34,7 @@ async function readWithActualHandle(t: { after(fn: () => void | Promise<void>): 
   let appended = false;
   const io: OriginFileIo = {
     realpath: (candidate) => realpathSync(candidate),
-    stat: (candidate) => statSync(candidate),
+    stat: statOriginPath,
     open: async (candidate, flags): Promise<OriginFileHandle> => {
       const handle = await fsOpen(candidate, flags);
       actualHandle = handle;
@@ -97,7 +98,7 @@ test("refuses bytes from an opened inode after canonical pathname is atomically 
   let renameError: unknown;
   const io: OriginFileIo = {
     realpath: (candidate) => realpathSync(candidate),
-    stat: (candidate) => statSync(candidate),
+    stat: statOriginPath,
     open: async (candidate, flags): Promise<OriginFileHandle> => {
       const handle = await fsOpen(candidate, flags);
       openedHandle = handle;
