@@ -145,7 +145,10 @@ export async function runPatchTransaction(args: RunPatchTransactionArgs): Promis
     // Best-effort: recovery failure must not block this transaction.
     try {
         const recovery = await recoverStaleJournals();
+        // Recovery scans the global journal, including other workspaces.
+        // Keep unrelated conflicts in the recovery report only.
         for (const conflict of recovery.conflicts) {
+            if (!transactionPaths.includes(canonicalTxPath(conflict.path))) continue;
             diagnostics.push(
                 `recovery conflict: ${conflict.path} drifted after crash of ${conflict.transactionId}; preserved on disk`,
             );

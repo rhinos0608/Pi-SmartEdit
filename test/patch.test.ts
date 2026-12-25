@@ -2724,3 +2724,32 @@ test("transfer: a supplied `after` anchor is rejected when `to` is a brand-new f
     assert.equal(existsSync(dstFile), false, "destination must not be created");
     assert.equal(readFileSync(srcFile, "utf8"), srcContent, "source must be unmodified");
 });
+
+test("post-edit recovery warnings only describe transaction paths", async (t) => {
+    const { appendIntent, buildJournalRecord, writePreparedJournal } = await import("../src/mutation/recovery-journal.js");
+    const { rmSync } = await import("node:fs");
+    const workdir = realpathSync(mkdtempSync(join(tmpdir(), "patch-recovery-")));
+    const previous = process.env.PI_SMARTEDIT_RECOVERY_DIR;
+    process.env.PI_SMARTEDIT_RECOVERY_DIR = join(workdir, "journal");
+    t.after(() => {
+        if (previous === undefined) delete process.env.PI_SMARTEDIT_RECOVERY_DIR;
+        else process.env.PI_SMARTEDIT_RECOVERY_DIR = previous;
+        rmSync(workdir, { recursive: true, force: true });
+    });
+    for (const name of ["a.ts", "other.ts"]) {
+        const path = join(workdir, name);
+        writeFileSync(path, "beta\n");
+        const record = buildJournalRecord("stale-" + name, [{ path, exists: true, content: Buffer.from("old") }]);
+        record.ownerPid = 2 ** 30;
+        await writePreparedJournal(record);
+        await appendIntent(record.transactionId, { op: "write", paths: [path], expectedPostSha: sha256("post"), expectedExists: true });
+    }
+    const { res } = await runApply({
+        workdir, fileContent: "beta\n", envelopeContent: "beta\n", fullFile: true,
+        edits: [{ oldText: "beta", newText: "BETA" }],
+        rpc: (env) => ({ ok: true, payload: env }),
+    });
+    assert.match(JSON.stringify(res.content), /recovery conflict: .*stale-a\.ts/);
+    assert.doesNotMatch(JSON.stringify(res.content), /other\.ts/);
+    assert.equal(readFileSync(join(workdir, "other.ts"), "utf8"), "beta\n");
+});
