@@ -23,11 +23,11 @@ export const TEXT_EDIT_PARAMETERS = {
                     scope: {
                         type: "object",
                         additionalProperties: false,
-                        description: "Optional symbol scope narrowing where oldText is searched. Provide at least one of name, namePath, line.",
+                        description: "Optional text or symbol scope narrowing where oldText is searched. Provide at least one of name, namePath, line.",
                         properties: {
                             name: { type: "string", description: "Symbol name to scope the search (e.g., function name)." },
                             namePath: { type: "string", description: "Qualified symbol path (e.g., 'MyClass.myMethod')." },
-                            line: { type: "integer", minimum: 1, description: "1-based line hint for disambiguation." },
+                            line: { type: "integer", minimum: 1, description: "1-based first line of oldText. With name/namePath, a symbol hint." },
                         },
                     },
                 },
@@ -39,7 +39,7 @@ export const TEXT_EDIT_PARAMETERS = {
 } as const;
 
 export const TEXT_EDIT_DESCRIPTION =
-    "Atomic text edits. Existing files need fresh strong read coverage. New files may start empty. Supply path and edits (per-edit path overrides). Copy exact oldText without line numbers, replace with newText. Prefer transfer for verbatim reuse. Returns applied/rejected/failed.";
+    "Atomic text edits. Existing files need fresh strong read coverage. New files may start empty. Supply path and edits (per-edit path overrides). Copy exact oldText without line numbers, replace with newText. For duplicates set scope.line to the first line of oldText. Prefer transfer for verbatim reuse. Returns applied/rejected/failed.";
 
 const TEXT_ITEM_UNSUPPORTED_KEYS = new Set(["hashline", "lineRange", "target"]);
 
@@ -131,7 +131,10 @@ function checkOneValidatedItem(edit: unknown, i: number, targets: Map<number, Re
         return `edit.edits[${i}].${unsupported} is not supported in text edit mode`;
     }
     const mapped = targets.get(i);
-    if (mapped) record.target = mapped;
+    if (mapped && typeof mapped.line === "number" && !mapped.name && !mapped.namePath) {
+        const lines = String(record.oldText ?? "").split("\n").length;
+        record.lineRange = { startLine: mapped.line, endLine: mapped.line + lines - 1 };
+    } else if (mapped) record.target = mapped;
     return null;
 }
 
@@ -157,7 +160,7 @@ function validateTextEditRequest(input: unknown): { ok: true; value: EditRequest
     const top = input as Record<string, unknown>;
     const dialectErr = checkTopLevelDialect(top);
     if (dialectErr) return { ok: false, error: dialectErr };
-    // Map agent-facing `scope` to the internal identifier-only `target`
+    // Map agent-facing `scope` to a bounded line range or symbol target
     // (which the planner treats as search scoping) before shared validation,
     // which does not know the `scope` key. Items are copied so caller input
     // is never mutated.

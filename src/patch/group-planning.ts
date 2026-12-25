@@ -528,8 +528,8 @@ async function planNormalTextEdits(
         const message = matchCode === "NOT_FOUND"
             ? `failed: target not found in ${ctx.group.rawPath}; re-inspect the file and retry with current exact text`
             : matchCode === "AMBIGUOUS"
-                ? `failed: ambiguous edit in ${ctx.group.rawPath}; provide more surrounding context, add target/lineRange scope, or use replaceAll`
-                : `failed: edit (${ctx.group.rawPath})`;
+                ? `failed: ambiguous edit in ${ctx.group.rawPath}; include unique surrounding text or set scope.line to the 1-based first line of oldText in that edit. Use replaceAll only if every match should change`
+                : `failed: edit (${ctx.group.rawPath}): ${msg.slice(0, 1400)}`;
         return {
             ok: false,
             result: {

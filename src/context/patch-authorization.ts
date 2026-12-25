@@ -110,10 +110,10 @@ export function checkResourceCoverage(
         (target) => !resource.allowedRanges.some((allowed) => withinRange(target, allowed)),
     );
     if (uncovered.length === 0) return null;
-    const first = uncovered[0];
-    return first
-        ? `coverage: ${uncovered.length} occurrence(s) outside allowedRanges (e.g. [${first.startLine},${first.endLine}])`
-        : `coverage: ${uncovered.length} occurrence(s) outside allowedRanges`;
+    const ranges = uncovered.slice(0, 12).map(({ startLine, endLine }) =>
+        startLine === endLine ? String(startLine) : `${startLine}-${endLine}`,
+    );
+    return `coverage: ${uncovered.length} occurrence(s) outside allowedRanges (lines ${ranges.join(", ")}${uncovered.length > 12 ? ", ..." : ""})`;
 }
 
 export function findResourceForCanonicalPath(

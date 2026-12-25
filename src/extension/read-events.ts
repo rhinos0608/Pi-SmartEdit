@@ -129,13 +129,25 @@ export function releaseClaimOnFailedMutation(event: { toolName?: string; isError
   }
 }
 
+/**
+ * Nested tool results are available to the calling tool (e.g. codemode), not
+ * automatically to the model. The parent may return only a summary, truncate
+ * the result, or fail. Do not treat a nested result as a displayed read, even
+ * if its evidence envelope and raw source are otherwise valid. A subsequent
+ * direct read can establish/refresh authority; existing direct authority is
+ * left intact and still subject to its normal freshness checks.
+ */
+function isDirectReadResult(event: { parentToolCallId?: string }): boolean {
+  return event.parentToolCallId === undefined;
+}
+
 /** tool_result seam: ingest SmartRead workspace evidence into prior authority store. */
 export function ingestWorkspaceEvidence(
-  event: { toolName?: string; isError?: boolean; details?: unknown },
+  event: { toolName?: string; isError?: boolean; details?: unknown; parentToolCallId?: string },
   store: PriorAuthorityStore | null,
 ): void {
   try {
-    const wsEvidence = (event.toolName === "read" ||
+    const wsEvidence = isDirectReadResult(event) && (event.toolName === "read" ||
       event.toolName === "read_files" ||
       event.toolName === "read_multiple_files" ||
       event.toolName === "intent_read") && !event.isError
@@ -231,11 +243,12 @@ export async function recordCompleteSingleRead(
  * original early return after the offset/limit branch).
  */
 export async function handleSingleReadResult(
-  event: { toolName?: string; isError?: boolean; content?: unknown; input?: unknown },
+  event: { toolName?: string; isError?: boolean; content?: unknown; input?: unknown; parentToolCallId?: string },
   toolCwd: string,
 ): Promise<boolean> {
   if (
     event.toolName !== "read" ||
+    !isDirectReadResult(event) ||
     event.isError ||
     !event.content
   ) {
@@ -265,11 +278,12 @@ export async function handleSingleReadResult(
 
 /** tool_result seam: read_files / read_multiple_files cache population. */
 export async function handleMultiReadResult(
-  event: { toolName?: string; isError?: boolean; details?: unknown; input?: unknown },
+  event: { toolName?: string; isError?: boolean; details?: unknown; input?: unknown; parentToolCallId?: string },
   toolCwd: string,
 ): Promise<void> {
   if (
     (event.toolName !== "read_files" && event.toolName !== "read_multiple_files") ||
+    !isDirectReadResult(event) ||
     event.isError
   ) {
     return;
@@ -314,11 +328,12 @@ export async function handleMultiReadResult(
 
 /** tool_result seam: intent_read cache population. */
 export async function handleIntentReadResult(
-  event: { toolName?: string; isError?: boolean; details?: unknown },
+  event: { toolName?: string; isError?: boolean; details?: unknown; parentToolCallId?: string },
   toolCwd: string,
 ): Promise<void> {
   if (
     event.toolName !== "intent_read" ||
+    !isDirectReadResult(event) ||
     event.isError
   ) {
     return;

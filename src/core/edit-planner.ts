@@ -975,7 +975,7 @@ async function resolveAstTargetScope(
     const parseHint = resolveDiag.parseError ? ` ${resolveDiag.parseError}` : "";
     throw new Error(
       `edits[${index}] could not resolve AST target${edit.description ? ` (${edit.description})` : ""} in ${filePath}.${parseHint} ` +
-        `Provide a resolvable target.name/namePath/kind/line or re-inspect the file.`,
+        `For text edits, use scope.line alone at the first line of oldText or include unique surrounding text.`,
     );
   }
   return astScope;

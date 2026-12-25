@@ -117,10 +117,13 @@ export function registerEditTool(pi: ExtensionAPI, session: SessionState): void 
         const hasLineRangeFailure = reason === "coverage" && result.details.diagnostics.some(
           (diagnostic) => diagnostic.includes("outside allowedRanges"),
         );
+        const missing = hasLineRangeFailure
+          ? result.details.diagnostics.map((item) => /outside allowedRanges \(lines ([0-9, .-]+)\)/.exec(item)?.[1]).filter(Boolean).join(", ")
+          : "";
         const note = reason === "stale"
           ? "\n\nNot applied: file changed since last read. Read the file again, then retry."
           : hasLineRangeFailure
-            ? "\n\nNot applied: exact target lines were not detected as read. Read those lines, then retry."
+            ? "\n\nNot applied: exact target lines were not detected as read. " + (missing ? `Read lines ${missing} of the target file before retrying. A full read covers all targets.` : "Read those lines, then retry.")
             : reason === "coverage"
               ? "\n\nNot applied: required file coverage was unavailable. Read the file (full file or target lines), then retry."
               : "";

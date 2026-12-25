@@ -763,7 +763,7 @@ test("successful in-workspace write emits valid evidence and authorizes immediat
       { cwd: process.cwd() },
     );
     assert.equal((rangeResult.details.status as { reason?: string }).reason, "coverage");
-    assert.match(rangeResult.content.map((block) => block.text).join("\n"), /exact target lines were not detected as read/);
+    assert.match(rangeResult.content.map((block) => block.text).join("\n"), /exact target lines were not detected as read.*Read lines 3 of/);
   } finally {
     rmSync(workspaceDir, { recursive: true, force: true });
     rmSync(siblingDir, { recursive: true, force: true });

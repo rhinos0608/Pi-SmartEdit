@@ -123,3 +123,18 @@ test("getActiveEditMode resolves text by default, hashline via PI_EDIT_MODE", ()
     assert.equal(getActiveEditMode({ PI_EDIT_MODE: "hashline" }).id, "hashline");
     assert.equal(getActiveEditMode({ SMART_EDIT_USE_HASHLINE_EDITING: "1" }).id, "hashline");
 });
+
+test("line-only retry confines duplicate text without a parser", async () => {
+    const { planTextEdits } = await import("../src/core/edit-planner.js");
+    const content = "  setter();\nother();\n    setter();";
+    const plan = (line: number) => {
+        const v = getEditModeSpec("text").validate({
+            path: "generate.cpp", edits: [{ oldText: "  setter();", newText: "  changed();", scope: { line } }],
+        });
+        assert.ok(v.ok);
+        return planTextEdits({ content, edits: v.value.edits!, filePath: "generate.cpp", astResolver: null });
+    };
+    assert.equal((await plan(1)).newContent, "  changed();\nother();\n    setter();");
+    await assert.rejects(plan(2));
+    await assert.rejects(plan(10), /out of range/);
+});
