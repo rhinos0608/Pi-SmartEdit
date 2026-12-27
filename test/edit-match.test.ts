@@ -276,3 +276,8 @@ describe("edit-match normalization + adaptation", () => {
     assert.equal(r.matchedText, "price is $& total");
   });
 });
+
+it("does not count or synthesize empty search anchors", () => {
+  assert.equal(countOccurrences("abc", ""), 0);
+  assert.equal(findText("alpha\nbeta", "            ", SPACE4).found, false);
+});

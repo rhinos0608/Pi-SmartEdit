@@ -538,12 +538,7 @@ function assertUnicodeUnique(
 ): void {
   const fuzzyContent = normalizeForFuzzyMatch(scopedContent);
   const fuzzyOldText = normalizeForFuzzyMatch(edit.oldText);
-  let fuzzyCount = 0;
-  let pos = 0;
-  while ((pos = fuzzyContent.indexOf(fuzzyOldText, pos)) !== -1) {
-    fuzzyCount++;
-    pos += fuzzyOldText.length;
-  }
+  const fuzzyCount = countOccurrences(fuzzyContent, fuzzyOldText);
   if (fuzzyCount > 1) {
     throw getAmbiguousError(
       ctx.path, index, ctx.totalEdits, fuzzyCount, undefined, edit.description,
@@ -586,7 +581,10 @@ function assertExactTierUnique(
 ): void {
   const strippedOld = edit.oldText.replace(/^[\t ]+/gm, '');
   const strippedContent = scopedContent.replace(/^[\t ]+/gm, '');
-  const exactCount = countOccurrences(strippedContent, strippedOld);
+  // A whitespace-only literal has no indentation-independent anchor.
+  const exactCount = strippedOld.length
+    ? countOccurrences(strippedContent, strippedOld)
+    : countOccurrences(scopedContent, edit.oldText);
   if (exactCount > 1) {
     throw getAmbiguousError(
       ctx.path, index, ctx.totalEdits, exactCount, undefined, edit.description,

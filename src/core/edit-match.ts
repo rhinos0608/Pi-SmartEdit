@@ -603,6 +603,7 @@ function tryUnicodeMatch(
 
   const fuzzyContent = normalizeForFuzzyMatch(searchContent);
   const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+  if (!fuzzyOldText.length) return null;
 
   // Search from the start of the windowed content
   const fuzzyIndex = fuzzyContent.indexOf(fuzzyOldText);
@@ -681,6 +682,7 @@ function tryCommentPrefixMatch(
   // Strip comment prefixes from both
   const strippedContent = stripCommentPrefixes(searchContent, prefix);
   const strippedOld = stripCommentPrefixes(oldText, prefix);
+  if (!strippedOld.length) return null;
 
   // Search for stripped oldText in stripped content
   const strippedIdx = strippedContent.indexOf(strippedOld);
@@ -735,6 +737,7 @@ function tryStrippedIndentMatch(
 
   const strippedContent = stripIndent(searchContent);
   const strippedOld = stripIndent(oldText);
+  if (!strippedOld.length) return null;
 
   const strippedIdx = strippedContent.indexOf(strippedOld);
   if (strippedIdx === -1) return null;

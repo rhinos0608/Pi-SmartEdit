@@ -18,6 +18,7 @@ import type { ClosestMatchDiagnostic } from "./types";
 // ─── Count occurrences ──────────────────────────────────────────────
 
 export function countOccurrences(content: string, oldText: string): number {
+  if (!oldText.length) return 0;
   let count = 0;
   let pos = 0;
   while ((pos = content.indexOf(oldText, pos)) !== -1) {

@@ -78,3 +78,18 @@ describe("applyEdits batch validation", () => {
     assert.strictEqual(hookCalls, 1);
   });
 });
+
+describe("whitespace-only edit targets", () => {
+  it("rejects repeated indentation in a batch even for a no-op", async () => {
+    const indent = " ".repeat(12);
+    await assert.rejects(applyEdits(indent + "a\n" + indent + "b", [
+      { oldText: indent, newText: indent },
+      { oldText: "b", newText: "c" },
+    ], "batch.py"), /ambiguous|multiple|occurrences|2 times/i);
+  });
+
+  it("allows a unique literal indentation change", async () => {
+    const result = await applyEdits("    a", [{ oldText: "    ", newText: "  " }], "batch.py");
+    assert.equal(result.newContent, "  a");
+  });
+});
