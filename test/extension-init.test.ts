@@ -560,7 +560,7 @@ test("tool_result with details.workspaceEvidence is recorded into prior authorit
   assert.equal(readFileSync(filePath, "utf8"), content, "file must be unchanged");
 });
 
-test("registered edit emits an invalidation receipt for prior-authorized commit and isolates hostile subscribers", async () => {
+test("registered edit commits bytes despite a throwing receipt subscriber and isolates hostile subscribers", async () => {
   const tmpDir = realpathSync(mkdtempSync(join(tmpdir(), "edit-receipt-")));
   const filePath = join(tmpDir, "a.ts");
   const content = "alpha\nbeta\n";
@@ -572,6 +572,7 @@ test("registered edit emits an invalidation receipt for prior-authorized commit 
   await [...pi._events.get("tool_result")!][0]({ toolName: "read", isError: false, details: { workspaceEvidence: envelope } }, { cwd: tmpDir });
   let secondSubscriberPath: string | undefined;
   let mutationRejected = false;
+  let listenerThrew = false;
   pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => {
     const item = payload as { changedResources: Array<{ canonicalPath: string }> };
     try {
@@ -583,12 +584,18 @@ test("registered edit emits an invalidation receipt for prior-authorized commit 
   pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => {
     secondSubscriberPath = (payload as { changedResources: Array<{ canonicalPath: string }> }).changedResources[0].canonicalPath;
   });
+  pi.events.on(MUTATION_RECEIPT_CHANNEL, () => {
+    listenerThrew = true;
+    throw new Error("subscriber failure");
+  });
 
   const result = await pi._tools.get("edit")!.execute("edit-receipt-call", { path: filePath, edits: [{ oldText: "alpha", newText: "ALPHA" }] }, undefined, undefined, { cwd: tmpDir });
   const details = result.details as unknown as { status: { kind: string }; evidenceRef: { inspectionId: string; resourceIds: readonly string[] }; changedResources: ReadonlyArray<{ canonicalPath: string }> };
   assert.equal(details.status.kind, "applied", JSON.stringify(details));
   assert.deepEqual(details.evidenceRef, { inspectionId: "", resourceIds: [] });
   assert.equal(mutationRejected, true);
+  assert.equal(listenerThrew, true);
+  assert.equal(readFileSync(filePath, "utf8"), "ALPHA\nbeta\n");
   assert.equal(secondSubscriberPath, realpathSync(filePath));
   assert.ok(details.changedResources.some((resource) => resource.canonicalPath === realpathSync(filePath)));
   assert.match(result.content.map((block) => block.text).join("\n"), /applied/i);
