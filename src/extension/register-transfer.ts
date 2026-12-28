@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { appendDiagnosticsToContent } from "../mutation/post-mutation.js";
+import { emitTrustedMutationReceipt } from "../mutation/receipt.js";
 import type { PatchToolDeps } from "../patch.js";
 import { createTransferTool } from "../transfer/tool.js";
 import { EditTextComponent, renderEditDiff } from "./render.js";
@@ -100,6 +101,7 @@ export function registerTransferTool(pi: ExtensionAPI, session: SessionState): v
                         ctx,
                     ),
                 );
+                emitTrustedMutationReceipt(bus, toolCallId, "transfer", result.details);
                 const reason = result.details?.status?.kind === "rejected" ? result.details.status.reason : undefined;
                 const note = reason === "stale"
                     ? "\n\nNot applied: source changed since last read. Read the source file again, then retry the transfer."

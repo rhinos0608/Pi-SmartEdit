@@ -14,6 +14,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, realpathSync, readFileSy
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { computeLineHashSync, initHashline } from "../src/hashline/hashline.js";
+import { MUTATION_RECEIPT_CHANNEL } from "../src/mutation/receipt.js";
 import { execFileSync } from "node:child_process";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -28,6 +30,34 @@ import { PROTOCOL_SCHEMA_VERSION, hashSessionFilePath, resourceIdFor, validateIn
 
 function sha256(s: string): string {
   return createHash("sha256").update(s, "utf8").digest("hex");
+}
+
+function makeFullFileEnvelope(args: {
+  sessionFilePath: string;
+  canonicalRoot: string;
+  canonicalFile: string;
+  content: string;
+}): WorkspaceEvidenceEnvelope {
+  const lines = args.content.split("\n");
+  const resource: InspectedResource = {
+    resourceId: resourceIdFor({ canonicalPath: args.canonicalFile, kind: "full" }),
+    canonicalPath: args.canonicalFile,
+    kind: "full",
+    coverage: "full-file",
+    allowedRanges: [{ startLine: 1, endLine: Math.max(1, lines.length) }],
+    fullFileSha256: sha256(args.content),
+    fresh: true,
+    lineCount: lines.length,
+  };
+  return {
+    schemaVersion: PROTOCOL_SCHEMA_VERSION,
+    inspectionId: sha256(`inspection:${args.sessionFilePath}:${args.canonicalFile}`),
+    sessionId: hashSessionFilePath(args.sessionFilePath),
+    workspaceRoot: args.canonicalRoot,
+    canonicalWorkspaceRoot: args.canonicalRoot,
+    createdAt: new Date().toISOString(),
+    resources: [resource],
+  };
 }
 
 function makeLineRangeEnvelope(args: {
@@ -528,6 +558,59 @@ test("tool_result with details.workspaceEvidence is recorded into prior authorit
   assert.equal(d.status.reason, "coverage");
   assert.match(result.content.map((block) => block.text).join("\n"), /required file coverage was unavailable|exact target lines were not detected as read/);
   assert.equal(readFileSync(filePath, "utf8"), content, "file must be unchanged");
+});
+
+test("registered edit emits an invalidation receipt for prior-authorized commit and isolates hostile subscribers", async () => {
+  const tmpDir = realpathSync(mkdtempSync(join(tmpdir(), "edit-receipt-")));
+  const filePath = join(tmpDir, "a.ts");
+  const content = "alpha\nbeta\n";
+  writeFileSync(filePath, content, "utf8");
+  const pi = createMockPI(); init(pi);
+  const sessionFilePath = "/sessions/edit-receipt.jsonl";
+  await [...pi._events.get("session_start")!][0]({}, { sessionManager: { getSessionFile: () => sessionFilePath } });
+  const envelope = makeFullFileEnvelope({ sessionFilePath, canonicalRoot: realpathSync(process.cwd()), canonicalFile: realpathSync(filePath), content });
+  await [...pi._events.get("tool_result")!][0]({ toolName: "read", isError: false, details: { workspaceEvidence: envelope } }, { cwd: tmpDir });
+  let receipt: unknown;
+  pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => {
+    receipt = payload;
+    const item = payload as { changedResources: Array<{ canonicalPath: string }> };
+    item.changedResources[0].canonicalPath = "/subscriber-corruption";
+    throw new Error("hostile subscriber");
+  });
+
+  const result = await pi._tools.get("edit")!.execute("edit-receipt-call", { path: filePath, edits: [{ oldText: "alpha", newText: "ALPHA" }] }, undefined, undefined, { cwd: tmpDir });
+  const details = result.details as unknown as { status: { kind: string }; evidenceRef: { inspectionId: string; resourceIds: readonly string[] }; changedResources: ReadonlyArray<{ canonicalPath: string }> };
+  assert.equal(details.status.kind, "applied", JSON.stringify(details));
+  assert.deepEqual(details.evidenceRef, { inspectionId: "", resourceIds: [] });
+  assert.equal((receipt as { toolCallId: string }).toolCallId, "edit-receipt-call");
+  assert.equal((receipt as { tool: string }).tool, "edit");
+  assert.ok((receipt as { changedResources: Array<{ canonicalPath: string }> }).changedResources.some((resource) => resource.canonicalPath === "/subscriber-corruption"));
+  assert.ok(details.changedResources.some((resource) => resource.canonicalPath === realpathSync(filePath)));
+});
+
+test("registered transfer emits an invalidation receipt for prior-authorized copy", async () => {
+  await initHashline();
+  const tmpDir = realpathSync(mkdtempSync(join(tmpdir(), "transfer-receipt-")));
+  const sourcePath = join(tmpDir, "source.ts");
+  const content = "alpha\nbeta\n";
+  writeFileSync(sourcePath, content, "utf8");
+  const pi = createMockPI(); init(pi);
+  const sessionFilePath = "/sessions/transfer-receipt.jsonl";
+  await [...pi._events.get("session_start")!][0]({}, { sessionManager: { getSessionFile: () => sessionFilePath } });
+  const envelope = makeFullFileEnvelope({ sessionFilePath, canonicalRoot: realpathSync(process.cwd()), canonicalFile: realpathSync(sourcePath), content });
+  await [...pi._events.get("tool_result")!][0]({ toolName: "read", isError: false, details: { workspaceEvidence: envelope } }, { cwd: tmpDir });
+  let receipt: unknown;
+  pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => { receipt = payload; });
+
+  const lineAnchor = (line: number, text: string): string => `${line}${computeLineHashSync(line, text)}`;
+  const result = await pi._tools.get("transfer")!.execute("transfer-receipt-call", {
+    transfers: [{ op: "copy", from: sourcePath, range: { pos: lineAnchor(1, "alpha"), end: lineAnchor(1, "alpha") }, to: join(tmpDir, "copy.ts") }],
+  }, undefined, undefined, { cwd: tmpDir });
+  const details = result.details as { status: { kind: string } };
+  assert.equal(details.status.kind, "applied", JSON.stringify(details));
+  assert.equal((receipt as { toolCallId: string }).toolCallId, "transfer-receipt-call");
+  assert.equal((receipt as { tool: string }).tool, "transfer");
+  assert.ok((receipt as { changedResources: readonly unknown[] }).changedResources.length > 0);
 });
 
 test("workspace evidence from non-read tools does not authorize", async () => {

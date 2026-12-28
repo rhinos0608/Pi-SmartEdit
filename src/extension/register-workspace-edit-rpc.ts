@@ -20,6 +20,7 @@ import { generateDiffString } from "../core/edit-diff.js";
 import { planPositionalEdits } from "../lsp/positional-planner.js";
 import { globalRefactorPreviewCache } from "../lsp/refactor-preview-cache.js";
 import { claimDiagnosticsOwner, releaseDiagnosticsOwner } from "../mutation/mutation-ownership.js";
+import { emitMutationReceipt, type MutationReceiptBus } from "../mutation/receipt.js";
 import type { PatchToolDeps } from "../patch/types.js";
 import {
   checkPlannedPreviewCaps,
@@ -302,8 +303,9 @@ export async function applyStagedEdit(args: {
   deps: PatchToolDeps;
   session: SessionState;
   payload: unknown;
+  receiptBus?: MutationReceiptBus;
 }): Promise<ApplyStagedEditResponse> {
-  const { deps, session, payload } = args;
+  const { deps, session, payload, receiptBus } = args;
   const sessionCwd = resolveSessionCwd(deps, session);
   if (!sessionCwd) {
     return applyRejected("rejected: no active session working directory", ["no active session working directory"]);
@@ -337,6 +339,7 @@ export async function applyStagedEdit(args: {
   const stagedFiles = cached.planned.stagedFiles;
   const laneDiagnostics = await runApplyPostLanes(deps, req, sessionCwd, stagedFiles);
   await mintApplyEvidence(session, stagedFiles);
+  if (receiptBus) emitMutationReceipt(receiptBus, req.toolCallId, "edit", result.details);
   return {
     ok: true,
     status: "applied",
@@ -361,7 +364,7 @@ export function registerWorkspaceEditRpc(
     channel: RPC_CHANNELS.workspaceEdit,
     handler: async (req: RequestEvent): Promise<unknown> => {
       if (req.rpc === "stage_workspace_edit") return stageWorkspaceEdit({ deps, session, payload: req.payload });
-      if (req.rpc === "apply_staged_edit") return applyStagedEdit({ deps, session, payload: req.payload });
+      if (req.rpc === "apply_staged_edit") return applyStagedEdit({ deps, session, payload: req.payload, receiptBus: bus });
       throw new Error(`unknown workspace-edit method ${req.rpc}`);
     },
   });

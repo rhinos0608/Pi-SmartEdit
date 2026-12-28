@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { WorkspaceEvidenceEnvelope } from "@rhinos0608/pi-workspace-protocol";
 
 import { appendDiagnosticsToContent } from "../mutation/post-mutation.js";
+import { emitTrustedMutationReceipt } from "../mutation/receipt.js";
 import { createPatchTool } from "../patch.js";
 import { getActiveEditMode } from "../edit-modes/index.js";
 import { buildPatchToolDeps } from "./patch-deps.js";
@@ -113,6 +114,7 @@ export function registerEditTool(pi: ExtensionAPI, session: SessionState): void 
             ctx,
           ),
         );
+        emitTrustedMutationReceipt(bus, toolCallId, "edit", result.details);
         const reason = result.details?.status?.kind === "rejected" ? result.details.status.reason : undefined;
         const hasLineRangeFailure = reason === "coverage" && result.details.diagnostics.some(
           (diagnostic) => diagnostic.includes("outside allowedRanges"),

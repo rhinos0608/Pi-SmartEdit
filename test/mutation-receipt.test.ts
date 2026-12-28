@@ -1,0 +1,86 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { emitMutationReceipt, emitTrustedMutationReceipt } from "../src/mutation/receipt.js";
+
+test("mutation receipt emits only validated applied changed-resource metadata", () => {
+  const emitted: Array<{ channel: string; payload: unknown }> = [];
+  const bus = { emit: (channel: string, payload: unknown) => emitted.push({ channel, payload }) };
+  const details = {
+    tool: "edit",
+    status: { kind: "applied" },
+    toolCallId: "host-call-1",
+    evidenceRef: { inspectionId: "a".repeat(64), resourceIds: ["resource-1"] },
+    usedEvidence: ["resource-1"],
+    changedResources: [{ resourceId: "resource-1", canonicalPath: "/repo/a.ts", fullFileSha256: "a".repeat(64), coverage: "full-file" }],
+    checks: { blocking: [], completed: [], advisory: [], skipped: [], timedOut: [] },
+    diagnostics: [],
+  };
+  emitMutationReceipt(bus, "host-call-1", "edit", details);
+  assert.deepEqual(emitted, [{
+    channel: "workspace:repository:v1:mutation",
+    payload: { version: 1, toolCallId: "host-call-1", tool: "edit", changedResources: [details.changedResources[0]] },
+  }]);
+});
+
+test("trusted registered receipts allow prior-authorized commits without manufacturing evidence", () => {
+  const emitted: Array<{ channel: string; payload: unknown }> = [];
+  const bus = { emit: (channel: string, payload: unknown) => emitted.push({ channel, payload }) };
+  const resource = { resourceId: "a".repeat(64), canonicalPath: "/repo/a.ts", fullFileSha256: "b".repeat(64), newFullFileSha256: "c".repeat(64), coverage: "full-file" };
+  const details = {
+    tool: "edit", status: { kind: "applied" }, toolCallId: "registered-call",
+    evidenceRef: { inspectionId: "", resourceIds: [] }, usedEvidence: [], changedResources: [resource],
+    checks: { blocking: [], completed: [], advisory: [], skipped: [], timedOut: [] }, diagnostics: [],
+  };
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", details);
+  assert.deepEqual(emitted[0]?.payload, {
+    version: 1, toolCallId: "registered-call", tool: "edit", changedResources: [resource],
+  });
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(details.evidenceRef, { inspectionId: "", resourceIds: [] });
+
+  emitMutationReceipt(bus, "registered-call", "edit", details);
+  emitTrustedMutationReceipt(bus, "registered-call", "transfer", details);
+  emitTrustedMutationReceipt(bus, "other-call", "edit", details);
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", { ...details, status: { kind: "failed", phase: "write" } });
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", { ...details, changedResources: [] });
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", { ...details, changedResources: [{ ...resource, resourceId: "" }] });
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", { ...details, changedResources: [{ ...resource, canonicalPath: "/repo/with\0nul" }] });
+  const sparseResources: unknown[] = [];
+  sparseResources.length = 1;
+  emitTrustedMutationReceipt(bus, "registered-call", "edit", { ...details, changedResources: sparseResources });
+  assert.equal(emitted.length, 1);
+});
+
+test("trusted registered receipt payload is detached from hostile synchronous subscribers", () => {
+  const resource = { resourceId: "a".repeat(64), canonicalPath: "/repo/a.ts", fullFileSha256: "b".repeat(64), coverage: "line-range" };
+  const details = {
+    tool: "transfer", status: { kind: "applied" }, toolCallId: "registered-call",
+    evidenceRef: { inspectionId: "", resourceIds: [] }, usedEvidence: [], changedResources: [resource],
+    checks: { blocking: [], completed: [], advisory: [], skipped: [], timedOut: [] }, diagnostics: [],
+  };
+  emitTrustedMutationReceipt({ emit: (_channel, payload) => {
+    const receipt = payload as { changedResources: Array<{ canonicalPath: string; resourceId: string }> };
+    receipt.changedResources[0].canonicalPath = "/corrupted";
+    receipt.changedResources[0].resourceId = "corrupted";
+    throw new Error("subscriber failure");
+  } }, "registered-call", "transfer", details);
+  assert.deepEqual(details.changedResources, [resource]);
+});
+
+test("mutation receipt suppresses rejected, noop, invalid, and throwing reports", () => {
+  const emitted: unknown[] = [];
+  const bus = { emit: (_channel: string, payload: unknown) => { emitted.push(payload); } };
+  const base = {
+    tool: "edit", status: { kind: "applied" }, toolCallId: "host-call-1",
+    evidenceRef: { inspectionId: "inspect-1", resourceIds: ["resource-1"] }, usedEvidence: [],
+    changedResources: [], checks: { blocking: [], completed: [], advisory: [], skipped: [], timedOut: [] }, diagnostics: [],
+  };
+  emitMutationReceipt(bus, "host-call-1", "edit", { ...base, status: { kind: "rejected", reason: "stale" } });
+  emitMutationReceipt(bus, "host-call-1", "edit", base);
+  emitMutationReceipt(bus, "different-call", "edit", { ...base, changedResources: [{ secret: "no" }] });
+  emitMutationReceipt({ emit: () => { throw new Error("reporting failed"); } }, "host-call-1", "edit", {
+    ...base,
+    changedResources: [{ resourceId: "resource-1", canonicalPath: "/repo/a.ts", fullFileSha256: "a".repeat(64), coverage: "full-file" }],
+  });
+  assert.deepEqual(emitted, []);
+});

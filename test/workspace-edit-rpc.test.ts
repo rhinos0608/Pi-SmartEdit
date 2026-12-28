@@ -475,12 +475,14 @@ describe("workspace-edit RPC", () => {
     assert.ok(applied.diagnostics.some((d) => d.includes("Risk warning")), "expected an advisory risk warning in diagnostics");
   });
 
-  it("full RPC round trip over the event bus", async () => {
+  it("full RPC round trip does not fabricate a receipt from invalid internal details", async () => {
     const pi = {
       events: ctx.bus,
       registerTool: () => {},
     } as unknown as Parameters<typeof registerWorkspaceEditRpc>[0];
     const server = registerWorkspaceEditRpc(pi, ctx.session);
+    const receipts: unknown[] = [];
+    const unsubscribe = ctx.bus.on("workspace:repository:v1:mutation", (payload) => receipts.push(payload));
     try {
       const client = createRpcClient({ bus: ctx.bus, channel: "pi.workspace.workspace_edit.rpc", timeoutMs: 5000 });
       try {
@@ -504,10 +506,13 @@ describe("workspace-edit RPC", () => {
         assert.equal(applyPayload.ok, true);
         assert.equal(applyPayload.status, "applied");
         assert.equal(readFileSync(ctx.file, "utf8"), "HELLO\nworld\n");
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(receipts.length, 0, "invalid internal MutationDetails must not produce a receipt");
       } finally {
         client.dispose();
       }
     } finally {
+      unsubscribe();
       server.dispose();
     }
   });
