@@ -70,16 +70,17 @@ function emitAllowlisted(
     tool: MutationTool,
     changedResources: MutationDetails["changedResources"],
 ): void {
-    bus.emit(MUTATION_RECEIPT_CHANNEL, {
+    const payload = Object.freeze({
         version: 1,
         toolCallId,
         tool,
-        changedResources: changedResources.map(({ resourceId, canonicalPath, fullFileSha256, newFullFileSha256, coverage }) => ({
+        changedResources: Object.freeze(changedResources.map(({ resourceId, canonicalPath, fullFileSha256, newFullFileSha256, coverage }) => Object.freeze({
             resourceId,
             canonicalPath,
             fullFileSha256,
             ...(newFullFileSha256 === undefined ? {} : { newFullFileSha256 }),
             coverage,
-        })),
+        }))),
     });
+    bus.emit(MUTATION_RECEIPT_CHANNEL, payload);
 }

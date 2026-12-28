@@ -51,19 +51,36 @@ test("trusted registered receipts allow prior-authorized commits without manufac
   assert.equal(emitted.length, 1);
 });
 
-test("trusted registered receipt payload is detached from hostile synchronous subscribers", () => {
+test("trusted registered receipt payload is immutable across synchronous subscribers", () => {
   const resource = { resourceId: "a".repeat(64), canonicalPath: "/repo/a.ts", fullFileSha256: "b".repeat(64), coverage: "line-range" };
   const details = {
     tool: "transfer", status: { kind: "applied" }, toolCallId: "registered-call",
     evidenceRef: { inspectionId: "", resourceIds: [] }, usedEvidence: [], changedResources: [resource],
     checks: { blocking: [], completed: [], advisory: [], skipped: [], timedOut: [] }, diagnostics: [],
   };
-  emitTrustedMutationReceipt({ emit: (_channel, payload) => {
-    const receipt = payload as { changedResources: Array<{ canonicalPath: string; resourceId: string }> };
-    receipt.changedResources[0].canonicalPath = "/corrupted";
-    receipt.changedResources[0].resourceId = "corrupted";
-    throw new Error("subscriber failure");
-  } }, "registered-call", "transfer", details);
+  let mutationRejected = false;
+  let secondSubscriberPath: string | undefined;
+  const subscribers: Array<(payload: unknown) => void> = [
+    (payload) => {
+      const receipt = payload as { changedResources: Array<{ canonicalPath: string; resourceId: string }> };
+      try {
+        receipt.changedResources[0].canonicalPath = "/corrupted";
+      } catch {
+        mutationRejected = true;
+      }
+      try {
+        receipt.changedResources[0].resourceId = "corrupted";
+      } catch {
+        mutationRejected = true;
+      }
+    },
+    (payload) => {
+      secondSubscriberPath = (payload as { changedResources: Array<{ canonicalPath: string }> }).changedResources[0].canonicalPath;
+    },
+  ];
+  emitTrustedMutationReceipt({ emit: (_channel, payload) => subscribers.forEach((subscriber) => subscriber(payload)) }, "registered-call", "transfer", details);
+  assert.equal(mutationRejected, true);
+  assert.equal(secondSubscriberPath, "/repo/a.ts");
   assert.deepEqual(details.changedResources, [resource]);
 });
 

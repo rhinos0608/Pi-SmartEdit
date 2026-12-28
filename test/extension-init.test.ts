@@ -570,22 +570,28 @@ test("registered edit emits an invalidation receipt for prior-authorized commit 
   await [...pi._events.get("session_start")!][0]({}, { sessionManager: { getSessionFile: () => sessionFilePath } });
   const envelope = makeFullFileEnvelope({ sessionFilePath, canonicalRoot: realpathSync(process.cwd()), canonicalFile: realpathSync(filePath), content });
   await [...pi._events.get("tool_result")!][0]({ toolName: "read", isError: false, details: { workspaceEvidence: envelope } }, { cwd: tmpDir });
-  let receipt: unknown;
+  let secondSubscriberPath: string | undefined;
+  let mutationRejected = false;
   pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => {
-    receipt = payload;
     const item = payload as { changedResources: Array<{ canonicalPath: string }> };
-    item.changedResources[0].canonicalPath = "/subscriber-corruption";
-    throw new Error("hostile subscriber");
+    try {
+      item.changedResources[0].canonicalPath = "/subscriber-corruption";
+    } catch {
+      mutationRejected = true;
+    }
+  });
+  pi.events.on(MUTATION_RECEIPT_CHANNEL, (payload) => {
+    secondSubscriberPath = (payload as { changedResources: Array<{ canonicalPath: string }> }).changedResources[0].canonicalPath;
   });
 
   const result = await pi._tools.get("edit")!.execute("edit-receipt-call", { path: filePath, edits: [{ oldText: "alpha", newText: "ALPHA" }] }, undefined, undefined, { cwd: tmpDir });
   const details = result.details as unknown as { status: { kind: string }; evidenceRef: { inspectionId: string; resourceIds: readonly string[] }; changedResources: ReadonlyArray<{ canonicalPath: string }> };
   assert.equal(details.status.kind, "applied", JSON.stringify(details));
   assert.deepEqual(details.evidenceRef, { inspectionId: "", resourceIds: [] });
-  assert.equal((receipt as { toolCallId: string }).toolCallId, "edit-receipt-call");
-  assert.equal((receipt as { tool: string }).tool, "edit");
-  assert.ok((receipt as { changedResources: Array<{ canonicalPath: string }> }).changedResources.some((resource) => resource.canonicalPath === "/subscriber-corruption"));
+  assert.equal(mutationRejected, true);
+  assert.equal(secondSubscriberPath, realpathSync(filePath));
   assert.ok(details.changedResources.some((resource) => resource.canonicalPath === realpathSync(filePath)));
+  assert.match(result.content.map((block) => block.text).join("\n"), /applied/i);
 });
 
 test("registered transfer emits an invalidation receipt for prior-authorized copy", async () => {
