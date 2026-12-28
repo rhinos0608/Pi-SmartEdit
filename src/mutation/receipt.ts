@@ -32,14 +32,28 @@ export function emitTrustedMutationReceipt(
     tool: MutationTool,
     input: unknown,
 ): void {
+    const changedResources = trustedMutationResources(input, trustedToolCallId, tool);
+    if (!changedResources) return;
     try {
-        if (!isRecord(input) || input.tool !== tool || input.toolCallId !== trustedToolCallId) return;
-        if (!isRecord(input.status) || input.status.kind !== "applied") return;
-        const changedResources = input.changedResources;
-        if (!isDenseChangedResources(changedResources)) return;
         emitAllowlisted(bus, trustedToolCallId, tool, changedResources);
     } catch {
-        // Reporting is advisory and must never affect a committed mutation.
+        // Subscriber failures must not turn a committed mutation into a failed edit.
+    }
+}
+
+/** Validate registered-tool result fields using the exact receipt emission contract. */
+export function trustedMutationResources(
+    input: unknown,
+    trustedToolCallId: string,
+    tool: MutationTool,
+): MutationDetails["changedResources"] | null {
+    try {
+        if (!isRecord(input) || input.tool !== tool || input.toolCallId !== trustedToolCallId) return null;
+        if (!isRecord(input.status) || input.status.kind !== "applied") return null;
+        const changedResources = input.changedResources;
+        return isDenseChangedResources(changedResources) ? changedResources : null;
+    } catch {
+        return null;
     }
 }
 

@@ -1,16 +1,31 @@
-import { readFile as fsReadFile } from "fs/promises";
+import { readFile as fsReadFile, realpath as fsRealpath } from "fs/promises";
+import { createHash } from "crypto";
 import { resolve } from "path";
 
 import type { ToolResultEvent } from "@earendil-works/pi-coding-agent";
-import type { LineRange, WorkspaceEvidenceEnvelope } from "@rhinos0608/pi-workspace-protocol";
+import type { LineRange, MutationTool, WorkspaceEvidenceEnvelope } from "@rhinos0608/pi-workspace-protocol";
 
 import { recordRead, recordReadSession } from "../context/read-cache";
 import type { PriorAuthorityStore } from "../context/evidence-authority.js";
 import { isMutationTool } from "../mutation/types.js";
 import { runAutoValidation, formatValidationFeedback } from "../verification/auto-validate";
 import { appendDiagnosticsToContent } from "../mutation/post-mutation.js";
+import { trustedMutationResources } from "../mutation/receipt.js";
 import type { PatchToolDetails } from "../patch.js";
 import type { RetryToolEvent } from "./retry-evidence.js";
+
+const MAX_POST_EDIT_HINT_BYTES = 2_048;
+
+function isCompletePostEditDiff(diff: string): boolean {
+  if (diff.includes("[diff truncated:")) return false;
+  const lines = diff.split("\n").filter((line) => line.length > 0);
+  return lines.length > 0 && lines.every((line) => /^ +\.\.\.$/.test(line) || /^([-+ ]) *\d+(?: .*)?$/.test(line));
+}
+
+function escapePostEditPath(path: string): string | null {
+  const escaped = JSON.stringify(path);
+  return escaped.length <= 160 ? escaped : null;
+}
 
 /**
  * Shared single-file read+record+validation helper, hoisted out of the
@@ -274,7 +289,7 @@ export async function handleEditRetryResult(
 
 /** tool_result seam: edit success read-cache refresh + evidence mint. */
 export async function handleEditSuccessResult(
-  event: { toolName?: string; isError?: boolean; content?: unknown; details?: unknown },
+  event: { toolName?: string; toolCallId?: string; isError?: boolean; content?: unknown; details?: unknown },
   toolCwd: string,
   buildMutationEvidence: BuildMutationEvidence,
   store: PriorAuthorityStore | null,
@@ -320,14 +335,76 @@ export async function handleEditSuccessResult(
     const narrowHints = new Map<string, PostEditNarrowHint>();
     for (const [path, chunks] of diffsByPath) narrowHints.set(path, parsePostEditDiff(chunks.join("\n")));
     const workspaceEvidence = await buildMutationEvidence(uniquePaths, narrowHints);
-    if (workspaceEvidence) {
-      store?.record(workspaceEvidence);
-      return {
-        content: event.content as ToolResultEvent["content"],
-        details: { ...(event.details as Record<string, unknown> ?? {}), workspaceEvidence },
-      };
+    if (workspaceEvidence) store?.record(workspaceEvidence);
+
+    const reusableByPath = new Map<string, string>();
+    const receiptResources = trustedMutationResources(details, event.toolCallId ?? "", event.toolName as MutationTool);
+    const completeDiffPaths = new Set<string>();
+    const incompleteDiffPaths = new Set<string>();
+    for (const entry of details.diffs) {
+      const candidate = entry as { path?: unknown; diff?: unknown };
+      if (typeof candidate.path !== "string") continue;
+      if (typeof candidate.diff !== "string" || !isCompletePostEditDiff(candidate.diff)) {
+        completeDiffPaths.delete(candidate.path);
+        incompleteDiffPaths.add(candidate.path);
+      } else if (!incompleteDiffPaths.has(candidate.path)) {
+        completeDiffPaths.add(candidate.path);
+      }
     }
-    return undefined;
+    const hasScopedReceipt = receiptResources !== null && !("previewId" in details) && typeof event.toolCallId === "string" && event.toolCallId.length > 0 && event.toolName === "edit";
+    if (hasScopedReceipt && store && workspaceEvidence && receiptResources) {
+      for (const path of uniquePaths) {
+        if (!completeDiffPaths.has(path)) continue;
+        try {
+          const canonicalPath = await fsRealpath(resolve(toolCwd, path));
+          const receipts = receiptResources.filter((resource) => resource.canonicalPath === canonicalPath);
+          if (receipts.length !== 1) continue;
+          const receiptHash = receipts[0].newFullFileSha256;
+          if (!receiptHash) continue;
+          if (details.repairs?.[canonicalPath]?.repairedContent) continue;
+          const matchingResources = workspaceEvidence.resources.filter((resource) => resource.canonicalPath === canonicalPath);
+          if (matchingResources.length !== 1) continue;
+          const matchingEvidence = matchingResources[0];
+          const authority = store.select(canonicalPath);
+          if (!authority || receiptHash !== matchingEvidence.fullFileSha256 || authority.fullFileSha256 !== receiptHash) continue;
+          const currentBytes = await fsReadFile(canonicalPath);
+          const currentSha = createHash("sha256").update(currentBytes).digest("hex");
+          const pathAfterRead = await fsRealpath(resolve(toolCwd, path));
+          if (pathAfterRead !== canonicalPath || currentSha !== receiptHash) continue;
+          const ranges = authority.coverage === "full-file"
+            ? [{ startLine: 1, endLine: authority.lineCount }]
+            : authority.allowedRanges;
+          const safePath = escapePostEditPath(path);
+          if (!safePath || ranges.length === 0 || ranges.length > 12) continue;
+          reusableByPath.set(path, `Post-edit authority: ${safePath} lines ${ranges.map((range) => `${range.startLine}-${range.endLine}`).join(", ")} are reusable; no reread needed.`);
+        } catch {
+          // If receipt, canonical path, or current bytes cannot be checked, require a reread.
+        }
+      }
+    }
+    const hints = uniquePaths.map((path) => {
+      const reusable = reusableByPath.get(path);
+      if (reusable) return reusable;
+      const safePath = escapePostEditPath(path);
+      return safePath
+        ? `Post-edit authority: re-read ${safePath} before editing it again.`
+        : "Post-edit authority: re-read the affected file before editing it again.";
+    });
+    const hintText = `\n\n${hints.join("\n")}`;
+    const boundedHintText = Buffer.byteLength(hintText, "utf8") <= MAX_POST_EDIT_HINT_BYTES
+      ? hintText
+      : "\n\nPost-edit authority: re-read affected files before editing them again.";
+    const content = appendDiagnosticsToContent(
+      event.content as Array<{ type: string; text?: unknown }>,
+      boundedHintText,
+    ) as ToolResultEvent["content"];
+    return {
+      content,
+      details: {
+        ...(event.details as Record<string, unknown> ?? {}),
+        ...(workspaceEvidence ? { workspaceEvidence } : {}),
+      },
+    };
   } catch {
     // Edit post-processing is advisory — silent degradation
     return undefined;

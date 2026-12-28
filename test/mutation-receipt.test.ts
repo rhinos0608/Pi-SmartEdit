@@ -37,6 +37,7 @@ test("trusted registered receipts allow prior-authorized commits without manufac
   });
   assert.equal(emitted.length, 1);
   assert.deepEqual(details.evidenceRef, { inspectionId: "", resourceIds: [] });
+  assert.doesNotThrow(() => emitTrustedMutationReceipt({ emit() { throw new Error("subscriber failed"); } }, "registered-call", "edit", details));
 
   emitMutationReceipt(bus, "registered-call", "edit", details);
   emitTrustedMutationReceipt(bus, "registered-call", "transfer", details);

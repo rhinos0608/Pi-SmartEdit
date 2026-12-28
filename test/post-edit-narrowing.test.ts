@@ -140,8 +140,9 @@ async function setup(contentFiles: Record<string, string>, priors: (cf: (rel: st
     const runEdit = (rel: string, edits: unknown[]) =>
         tool.execute("tc", { path: rel, edits }, undefined, undefined, { cwd: workdir });
     const mintAfterSuccess = async (res: { content: unknown; details: unknown }) => {
+        const toolCallId = (res.details as { toolCallId?: string }).toolCallId;
         const out = await handleEditSuccessResult(
-            { toolName: "edit", isError: false, content: (res as { content: unknown }).content, details: res.details },
+            { toolName: "edit", toolCallId, isError: false, content: (res as { content: unknown }).content, details: res.details },
             workdir,
             (paths: string[], hints?: unknown) =>
                 (buildMutationEvidence as (s: typeof session, p: string[], h?: unknown) => ReturnType<typeof buildMutationEvidence>)(
@@ -173,6 +174,151 @@ test("narrow: in-range edit applies, then out-of-range edit still rejects (no wi
     assert.equal(d2.status.kind, "rejected", "out-of-range second edit must still reject");
     assert.equal(d2.status.reason, "coverage");
     assert.match(readFileSync(t.cf("a.ts"), "utf8"), /const v15 = 15;/, "file must be unchanged by rejected edit");
+});
+
+test("post-edit hint reports only store-validated ranges for consecutive edits on the same span", async () => {
+    const content = lines(12);
+    const t = await setup({ "a.ts": content }, (cf) => [lineRangeResource(cf("a.ts"), { startLine: 4, endLine: 6 }, content)]);
+
+    const first = await t.runEdit("a.ts", [{ oldText: "const v5 = 5;", newText: "const v5 = 500;" }]);
+    const firstDetails = first.details as unknown as { changedResources?: ReadonlyArray<{ canonicalPath: string; newFullFileSha256?: string }> };
+    assert.equal(firstDetails.changedResources?.length, 1);
+    assert.equal(firstDetails.changedResources?.[0]?.canonicalPath, t.cf("a.ts"));
+    assert.equal(firstDetails.changedResources?.[0]?.newFullFileSha256, sha256(readFileSync(t.cf("a.ts"), "utf8")));
+    const firstResult = await t.mintAfterSuccess(first);
+    assert.ok(firstResult);
+    const firstText = (firstResult.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(firstText, /Post-edit authority: "a\.ts" lines 4-6 are reusable/);
+    assert.doesNotMatch(firstText, /const v5 = 500/);
+
+    const second = await t.runEdit("a.ts", [{ oldText: "const v5 = 500;", newText: "const v5 = 5000;" }]);
+    const secondResult = await t.mintAfterSuccess(second);
+    assert.ok(secondResult);
+    const secondText = (secondResult.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(secondText, /Post-edit authority: "a\.ts" lines 4-6 are reusable/);
+    assert.doesNotMatch(secondText, /const v5 = 5000/);
+});
+
+test("post-edit hint requires reread when a formatter changes bytes before evidence minting", async () => {
+    const content = lines(10);
+    const t = await setup({ "a.ts": content }, (cf) => [lineRangeResource(cf("a.ts"), { startLine: 3, endLine: 5 }, content)]);
+    const edit = await t.runEdit("a.ts", [{ oldText: "const v4 = 4;", newText: "const v4 = 400;" }]);
+    const output = await handleEditSuccessResult(
+        { toolName: "edit", toolCallId: (edit.details as { toolCallId?: string }).toolCallId, isError: false, content: edit.content, details: edit.details },
+        t.workdir,
+        async (paths, hints) => {
+            writeFileSync(t.cf("a.ts"), `${lines(10)}// formatted`, "utf8");
+            return buildMutationEvidence(t.session, paths, hints);
+        },
+        t.store,
+    );
+    assert.ok(output);
+    const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /Post-edit authority: re-read "a\.ts" before editing it again/);
+    assert.doesNotMatch(text, /are reusable/);
+});
+
+test("post-edit hint requires reread when final bytes no longer match the minted evidence", async () => {
+    const content = lines(10);
+    const t = await setup({ "a.ts": content }, (cf) => [lineRangeResource(cf("a.ts"), { startLine: 3, endLine: 5 }, content)]);
+    const edit = await t.runEdit("a.ts", [{ oldText: "const v4 = 4;", newText: "const v4 = 400;" }]);
+    const output = await handleEditSuccessResult(
+        { toolName: "edit", toolCallId: (edit.details as { toolCallId?: string }).toolCallId, isError: false, content: edit.content, details: edit.details },
+        t.workdir,
+        async (paths, hints) => {
+            const envelope = await buildMutationEvidence(t.session, paths, hints);
+            writeFileSync(t.cf("a.ts"), "external formatter changed the final bytes\n", "utf8");
+            return envelope;
+        },
+        t.store,
+    );
+    assert.ok(output);
+    const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /Post-edit authority: re-read "a\.ts" before editing it again/);
+    assert.doesNotMatch(text, /are reusable/);
+});
+
+test("post-edit hint requires a unique receipt with a postimage hash", async () => {
+    const content = lines(10);
+    const t = await setup({ "a.ts": content }, (cf) => [lineRangeResource(cf("a.ts"), { startLine: 3, endLine: 5 }, content)]);
+    const edit = await t.runEdit("a.ts", [{ oldText: "const v4 = 4;", newText: "const v4 = 400;" }]);
+    const details = edit.details as unknown as Record<string, unknown> & { changedResources?: unknown[] };
+    const variants = [
+        { ...details, changedResources: undefined },
+        { ...details, changedResources: [...(details.changedResources ?? []), ...(details.changedResources ?? [])] },
+        { ...details, previewId: "preview-only" },
+        { ...details, diffs: [{ path: "a.ts", diff: "... [diff truncated: showing first bytes]" }] },
+        { ...details, diffs: [{ path: "a.ts", diff: "unsupported diff format" }] },
+        { ...details, toolCallId: "different-tool-call" },
+        { ...details, changedResources: [{ canonicalPath: t.cf("a.ts"), newFullFileSha256: sha256(readFileSync(t.cf("a.ts"), "utf8")) }] },
+        { ...details, changedResources: [...(details.changedResources ?? []), { canonicalPath: `${t.cf("a.ts")}.other` }] },
+        { ...details, repairs: { [t.cf("a.ts")]: { repairedContent: "accepted formatter output" } } },
+    ];
+    for (const variant of variants) {
+        const output = await handleEditSuccessResult(
+            { toolName: "edit", toolCallId: (details.toolCallId as string), isError: false, content: edit.content, details: variant },
+            t.workdir,
+            (paths, hints) => buildMutationEvidence(t.session, paths, hints),
+            t.store,
+        );
+        assert.ok(output);
+        const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+        assert.match(text, /Post-edit authority: re-read "a\.ts" before editing it again/);
+        assert.doesNotMatch(text, /are reusable/);
+    }
+});
+
+test("post-edit hint escapes control characters in paths", async () => {
+    const path = "unsafe\nname.ts";
+    const output = await handleEditSuccessResult(
+        {
+            toolName: "edit",
+            isError: false,
+            content: [],
+            details: { status: { kind: "applied" }, diffs: [{ path, diff: "+ 1 line" }] },
+        },
+        "/nonexistent-cwd",
+        async () => undefined,
+        null,
+    );
+    assert.ok(output);
+    const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /unsafe\\nname/);
+});
+
+test("post-edit hint caps total output", async () => {
+    const paths = Array.from({ length: 40 }, (_, index) => `file-${index}.ts`);
+    const output = await handleEditSuccessResult(
+        {
+            toolName: "edit",
+            isError: false,
+            content: [],
+            details: { status: { kind: "applied" }, diffs: paths.map((path) => ({ path, diff: "+ 1 line" })) },
+        },
+        "/nonexistent-cwd",
+        async () => undefined,
+        null,
+    );
+    assert.ok(output);
+    const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.ok(Buffer.byteLength(text, "utf8") <= 2_100);
+});
+
+test("post-edit hint asks for reread when no validated authority is available", async () => {
+    const output = await handleEditSuccessResult(
+        {
+            toolName: "edit",
+            isError: false,
+            content: [{ type: "text", text: "Edit applied." }],
+            details: { status: { kind: "applied" }, diffs: [{ path: "missing.ts", diff: "+ 1 line" }] },
+        },
+        "/nonexistent-cwd",
+        async () => undefined,
+        null,
+    );
+    assert.ok(output);
+    const text = (output.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /Post-edit authority: re-read "missing\.ts" before editing it again/);
 });
 
 test("narrow: prior full-file stays full-file after edit", async () => {
@@ -314,7 +460,8 @@ test("narrow-unit: multi-diff same-path concatenates before parse (later chunk k
         },
         null,
     );
-    assert.equal(out, undefined);
+    assert.ok(out);
+    assert.match((out.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n"), /re-read "a\.ts" before editing it again/);
     assert.deepEqual(seenPaths, ["a.ts"]);
     const hint: PostEditNarrowHint | undefined = seenHints?.get("a.ts");
     assert.ok(hint, "same-path chunks must merge into one hint");
